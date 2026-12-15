@@ -410,7 +410,9 @@
            (soff (the fixnum (vt-offset flat)))
            (et (array-element-type src)))
       (if (or (zerop n) (not (member et (list 'double-float 'single-float
-                                              '(signed-byte 64) '(signed-byte 32))
+                                              '(signed-byte 64) '(signed-byte 32)
+                                              '(signed-byte 16) '(unsigned-byte 16)
+                                              '(signed-byte 8) '(unsigned-byte 8))
                                :test #'equal)))
           ;; 空数组或非特化元素类型 → 旧路径（语义相同，仅速度差异）
           (multiple-value-bind (u i inv c) (%unique-slow tensor)

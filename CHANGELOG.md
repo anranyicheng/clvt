@@ -4,6 +4,52 @@
 
 ---
 
+## 2026-12-15（六十七）— perf: 排序族基数化 + 窄整型接入内核 + 复数基数排序
+
+排序族（`vt-sort` / `vt-argsort` 及其下游 `vt-unique` / `vt-median` / `vt-percentile`）
+原来只支持 4 种元素 dtype（f64/f32/i64/i32），其余类型——包括 i8/u8/i16/u16/bool——
+一律落回「摊成 list → 建 (值 . 下标) cons → `stable-sort`」的通用路径；
+支持的类型在长度 > 32 后走自底向上归并（1M double 约 30 ms，numpy 5.5 ms）。
+
+**改了什么**
+
+1. **实数向量的 LSD 基数排序内核**（`src/reduce-stats.lisp`）：插入排序（≤32）→
+   自底向上归并（33…4095）→ 基数排序（≥4096，`+RADIX-MIN+`）。键变换把有符号整数
+   / 浮点位模式映射为无符号可比键：有符号整数翻转符号位；浮点按符号位取反/置位，
+   `±0` 统一到同一键（稳定排序因此保持原相对次序），NaN 由调用方稳定压到 fiber 尾部。
+   64 位类型拆 hi/lo 两个 32-bit 字共 4 遍 16-bit 数字；32 位类型 2 遍 16-bit；
+   8/16 位窄整型 1~2 遍 8-bit（256 桶）。
+2. **argsort 基数内核**：键预先算到与下标对齐的 `KEY` 数组（按 `IDX[i]` 取元素，
+   兼容 NaN 分区后跳过缺位），每遍「键 + 下标」同步搬移；热循环外选定键源，
+   避免每遍 `VALS[IDX[i]]` 间接访存与循环内分支。窄整型 length ≥ 33 起直接走基数。
+3. **窄整型支持集从 4 扩到 8 种**（`%sortable-element-type-p`、`%sort-fibers`、
+   `%argsort-dispatch`、`src/setops.lisp` 的 `%unique-flat` 白名单）：i8/u8/i16/u16/bool
+   不再落回 list 路径。`vt-unique` 的窄整型随之切到 `%sort-fibers` 快路径。
+4. **`vt-sort` 非末轴快路径**：排序轴不是最后一维时，先用置换把它转置到末尾（零拷贝
+   视图）、连续化、复用整块 fiber 内核排序，再转置回原轴序。
+5. **复数排序基数内核**（`src/complex.lisp`）：complex128 用 4 个 32-bit 字键
+   （实部高/低、虚部高/低）8 遍 16-bit，complex64 用 2 字键 4 遍；字典序与 NaN 压尾、
+   `±0` 稳定语义与原 `%CX-SORT-LESS` 逐位一致；sort 走「基数排下标 → 按置换 gather」，
+   argsort 走同一预计算内核。长度阈值 `+CX-RADIX-MIN+` = 8192，更短的 fiber 仍归并。
+6. **浮点排序的 NaN 快扫**：无 NaN 时只读一遍即直接进内核，省掉稳定压缩整段的写回。
+
+| 1M 元素（同机） | 改前 | 改后 |
+|---|---:|---:|
+| `vt-sort` int8 | 113.6 ms | **2.8 ms** |
+| `vt-sort` int16 | — | 6.2 ms |
+| `vt-unique` int8 | 232 ms | **5.9 ms** |
+| `vt-sort` f64（随机） | ~51 ms | **~49 ms**（无 NaN 快扫；4 遍标量 LSD 的下限，同机 numpy 约 5.7 ms，差距在 SIMD introsort） |
+| `vt-argsort` complex128 | 378.6 ms | **91 ms** |
+| `vt-sort` complex128 | 191.9 ms | **113 ms** |
+| `argsort c128 ÷ f64` 倍率护栏 | 5.8×（超 3× 上限） | **1.6×** |
+
+复数倍率护栏（`cx-extreme-argsort-test`：argsort c128/f64 ≤ 3×、argsort ≤ 2.5× sort）
+已恢复通过；新增 `test/sort-radix-test.lisp`（136 条断言）独立重写稳定排序参照，
+覆盖 8 种实数 dtype 三档长度、NaN 压尾与 `±0` 相对次序、窄整型 unique、2D/3D 沿轴与
+转置/步进视图、复数两种精度及阈值前后边界；全部排序/复数相关既有套件通过。
+
+---
+
 ## 2026-11-12（六十六）— perf: npy 数据区改整块重解释，读快 26 倍
 
 这一轮查的是 `io.lisp` 的序列化路径 —— `vt-save` / `vt-load` 从 v0.3 起就没有

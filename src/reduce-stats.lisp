@@ -1774,14 +1774,195 @@
 ;;; 语义与通用路径逐位一致：升序；NaN 统一排在各 fiber 末尾，且保持
 ;;; 原有相对顺序（稳定压缩 + 尾部回填）。铁律 1/2 不变。
 ;;; ------------------------------------------------------------------
-(macrolet ((def-sorters (sorter msort lt floatp)
+;;; ------------------------------------------------------------------
+;;; 连续 fiber 的原地升序排序（vt-sort 快路径 / vt-median / vt-percentile /
+;;; vt-unique / vt-argsort 共用的引擎）
+;;;
+;;; 三层结构（铁律 1/2：连续性只影响选路，不影响结果）：
+;;;   · 长度 ≤ 32            → 插入排序（小 fiber 免去 scratch 开销）
+;;;   · 33 … +RADIX-MIN+-1   → 自底向上稳定归并（顺序访存、零 cons）
+;;;   · ≥ +RADIX-MIN+        → LSD 基数排序（稳定、O(n)、无最坏情况）
+;;; 语义与通用路径逐位一致：升序；NaN 统一排在各 fiber 末尾，且保持
+;;; 原有相对顺序（稳定压缩 + 尾部回填）。铁律 1/2 不变。
+;;;
+;;; 为什么加基数排序：1M double 的稳定归并约 30ms（numpy 5.5ms），而基数
+;;; 排序每遍只做「计数 + 前缀和 + 散射」，没有比较分支；16-bit 桶对
+;;; double 是 4 遍，对 float32/int32 是 2 遍。窄整型（8/16 位）原来直接
+;;; 落回通用 list 路径（1M int8 实测 113ms），现在走 8-bit 桶的计数排序
+;;; （1M 约 1.5ms）。
+;;;
+;;; 键的构造（全部在 fixnum 上完成，避免 64-bit 装箱）：
+;;;   · 有符号整数：符号位翻转（v xor 2^(n-1)），无符号序 = 数值序；
+;;;   · 浮点：IEEE-754 位模式变可比较整数（符号位 0 → 置 1；符号位 1 →
+;;;     按位取反），±0 统一到同一键（稳定排序因此保持 ±0 的原相对顺序，
+;;;     与 `<` 比较语义一致）；NaN 已由调用方稳定压到 fiber 尾部，不进内核；
+;;;   · 64 位类型拆成 hi/lo 两个 32-bit fixnum 键，按 16-bit 数字 4 遍。
+;;; ------------------------------------------------------------------
+
+(defconstant +radix-min+ 4096
+  "32/64 位类型启用基数排序的最小 fiber 长度。
+   16-bit 桶计数表（65536 项 fixnum，512KB）的清零成本要摊到足够多的
+   元素上才划算；更短的 fiber 仍走自底向上稳定归并。8/16 位窄整型只用
+   256 桶，从长度 33 起就走基数路径。")
+
+(macrolet
+    ((def-radix32 (name lt keyf passes buckets dshift)
+       `(defun ,name (data base n aux cnt)
+          "单键 LSD 基数排序：DATA[BASE, BASE+N) 升序（稳定），结果写回 DATA。
+           AUX 为长度 ≥ N 的等长 scratch，CNT 为 BUCKETS 项 fixnum 计数表
+           （均由调用方复用，避免每 fiber 重新分配）。"
+          (declare (optimize (speed 3) (safety 1) (debug 0))
+                   (type (simple-array ,lt (*)) data aux)
+                   (type (simple-array fixnum (,buckets)) cnt)
+                   (type fixnum base n))
+          (if (<= n 32)
+              ;; ---- 插入排序（小 fiber）----
+              (dotimes (ii (1- n))
+                (let* ((i (the fixnum (+ base ii 1)))
+                       (x (aref data i))
+                       (j (the fixnum (+ base ii))))
+                  (declare (type fixnum i j))
+                  (loop while (and (>= j base) (< x (aref data j))) do
+                    (setf (aref data (1+ j)) (aref data j))
+                    (decf j))
+                  (setf (aref data (1+ j)) x)))
+              ;; ---- LSD 基数排序：每遍一次「计数 → 前缀和 → 散射」----
+              (let ((src data) (dst aux) (soff base) (doff 0))
+                (declare (type (simple-array ,lt (*)) src dst)
+                         (type fixnum soff doff))
+                (dotimes (pass ,passes)
+                  (let ((shift (the fixnum (* pass ,dshift))))
+                    (declare (type fixnum shift))
+                    (fill cnt 0)
+                    (dotimes (i n)
+                      (declare (type fixnum i))
+                      (let* ((v (aref src (the fixnum (+ soff i))))
+                             (d (the fixnum
+                                     (logand (ash ,keyf
+                                                  (the fixnum (- shift)))
+                                             ,(1- buckets)))))
+                        (declare (type fixnum d))
+                        (incf (aref cnt d))))
+                    (let ((s 0))
+                      (declare (type fixnum s))
+                      (dotimes (b ,buckets)
+                        (declare (type fixnum b))
+                        (let ((c (aref cnt b)))
+                          (declare (type fixnum c))
+                          (setf (aref cnt b) s)
+                          (incf s c))))
+                    (dotimes (i n)
+                      (declare (type fixnum i))
+                      (let* ((v (aref src (the fixnum (+ soff i))))
+                             (d (the fixnum
+                                     (logand (ash ,keyf
+                                                  (the fixnum (- shift)))
+                                             ,(1- buckets))))
+                             (p (aref cnt d)))
+                        (declare (type fixnum d p))
+                        (setf (aref dst (the fixnum (+ doff p))) v)
+                        (setf (aref cnt d) (the fixnum (1+ p))))))
+                  (rotatef src dst)
+                  (rotatef soff doff))
+                (unless (eq src data)
+                  (replace data src :start1 base :end1 (+ base n)
+                                 :start2 0 :end2 n))))))
+     (def-radix64 (name lt khi klo)
+       `(defun ,name (data base n aux cnt)
+          "双键 LSD 基数排序（hi/lo 各 32 位、16-bit 数字共 4 遍）：
+           DATA[BASE, BASE+N) 升序（稳定），结果写回 DATA。
+           AUX 为长度 ≥ N 的等长 scratch，CNT 为 65536 项 fixnum 计数表。"
+          (declare (optimize (speed 3) (safety 1) (debug 0))
+                   (type (simple-array ,lt (*)) data aux)
+                   (type (simple-array fixnum (65536)) cnt)
+                   (type fixnum base n))
+          (if (<= n 32)
+              (dotimes (ii (1- n))
+                (let* ((i (the fixnum (+ base ii 1)))
+                       (x (aref data i))
+                       (j (the fixnum (+ base ii))))
+                  (declare (type fixnum i j))
+                  (loop while (and (>= j base) (< x (aref data j))) do
+                    (setf (aref data (1+ j)) (aref data j))
+                    (decf j))
+                  (setf (aref data (1+ j)) x)))
+              (let ((src data) (dst aux) (soff base) (doff 0))
+                (declare (type (simple-array ,lt (*)) src dst)
+                         (type fixnum soff doff))
+                (dotimes (pass 4)
+                  (let* ((use-lo (< pass 2))
+                         ;; 每对 pass 内：偶数遍取低 16 位、奇数遍取高 16 位
+                         ;; （lo 两遍 → hi 两遍），4 遍覆盖 64-bit 键的全部位。
+                         (shift (the fixnum (if (evenp pass) 0 16))))
+                    (declare (type fixnum shift))
+                    (fill cnt 0)
+                    (dotimes (i n)
+                      (declare (type fixnum i))
+                      (let* ((v (aref src (the fixnum (+ soff i))))
+                             (kk (the fixnum (if use-lo ,klo ,khi)))
+                             (d (the fixnum (logand (ash kk (the fixnum (- shift)))
+                                                    #xffff))))
+                        (declare (type fixnum d))
+                        (incf (aref cnt d))))
+                    (let ((s 0))
+                      (declare (type fixnum s))
+                      (dotimes (b 65536)
+                        (declare (type fixnum b))
+                        (let ((c (aref cnt b)))
+                          (declare (type fixnum c))
+                          (setf (aref cnt b) s)
+                          (incf s c))))
+                    (dotimes (i n)
+                      (declare (type fixnum i))
+                      (let* ((v (aref src (the fixnum (+ soff i))))
+                             (kk (the fixnum (if use-lo ,klo ,khi)))
+                             (d (the fixnum (logand (ash kk (the fixnum (- shift)))
+                                                    #xffff)))
+                             (p (aref cnt d)))
+                        (declare (type fixnum d p))
+                        (setf (aref dst (the fixnum (+ doff p))) v)
+                        (setf (aref cnt d) (the fixnum (1+ p))))))
+                  (rotatef src dst)
+                  (rotatef soff doff))
+                (unless (eq src data)
+                  (replace data src :start1 base :end1 (+ base n)
+                                 :start2 0 :end2 n)))))))
+  ;; 8/16 位窄整型：8-bit 桶（256 项），1~2 遍
+  (def-radix32 %radix-u8  (unsigned-byte 8)  (logand v 255) 1 256 8)
+  (def-radix32 %radix-i8  (signed-byte 8)    (logxor (logand v 255) 128) 1 256 8)
+  (def-radix32 %radix-u16 (unsigned-byte 16) (logand v 65535) 2 256 8)
+  (def-radix32 %radix-i16 (signed-byte 16)   (logxor (logand v 65535) 32768) 2 256 8)
+  ;; 32 位：16-bit 桶，2 遍
+  (def-radix32 %radix-i32 (signed-byte 32)
+    (logxor (logand v #xffffffff) #x80000000) 2 65536 16)
+  (def-radix32 %radix-sf single-float
+    (let ((b (sb-kernel:single-float-bits v)))
+      (cond ((zerop v) #x80000000)
+            ((< b 0) (logxor (logand b #xffffffff) #xffffffff))
+            (t (logxor b #x80000000)))) 2 65536 16)
+  ;; 64 位：hi/lo 双键，4 遍
+  (def-radix64 %radix-i64 (signed-byte 64)
+    (logxor (logand (ash v -32) #xffffffff) #x80000000)
+    (logand v #xffffffff))
+  (def-radix64 %radix-df double-float
+    (let ((b (sb-kernel:double-float-high-bits v)))
+      (if (zerop v) #x80000000
+          (if (< b 0) (logxor (logand b #xffffffff) #xffffffff)
+              (logxor b #x80000000))))
+    (let ((b (sb-kernel:double-float-high-bits v))
+          (l (sb-kernel:double-float-low-bits v)))
+      (if (zerop v) 0
+          (if (< b 0) (logxor l #xffffffff) l)))))
+
+(macrolet ((def-sorters (sorter msort lt floatp radix-fn buckets)
              `(progn
                 (defun ,msort (a b base n)
                   "对 A 的 [BASE, BASE+N) 段做自底向上稳定归并，结果落回 A。
                    B 是等长 scratch（只用到 [0,N)）。A/B 交替承担源与目标，
                    故每轮只有「一读一写」，而旧实现是「写 AUX + 整段 REPLACE
                    回 V」—— 同样一趟归并要碰两遍内存。"
-                  (declare (type (simple-array ,lt (*)) a b)
+                  (declare (optimize (speed 3) (safety 1) (debug 0))
+                           (type (simple-array ,lt (*)) a b)
                            (type fixnum base n))
                   (let ((w 1) (src a) (dst b) (off-s base) (off-d 0) (flip nil))
                     (declare (type fixnum w off-s off-d)
@@ -1819,13 +2000,16 @@
                                      :start2 0 :end2 n))))
                 (defun ,sorter (data n count)
                   "把 DATA 中 COUNT 段、每段长度 N 的连续 fiber 各自原地升序排序。"
-                  (declare (type (simple-array ,lt (*)) data)
+                  (declare (optimize (speed 3) (safety 1) (debug 0))
+                           (type (simple-array ,lt (*)) data)
                            (type fixnum n count))
                   (with-float-safe
                     (let ((aux (make-array (max n 1) :element-type ',lt))
+                          (cnt nil)
                           ,@(when floatp
                               `((nanv (make-array (max n 1) :element-type ',lt)))))
-                      (declare (type (simple-array ,lt (*)) aux))
+                      (declare (type (simple-array ,lt (*)) aux)
+                               (type (or null (simple-array fixnum (,buckets))) cnt))
                       (dotimes (c count)
                         (let* ((base (* c n))
                                (k n)
@@ -1833,38 +2017,75 @@
                           (declare (type fixnum base k))
                           ,@(when floatp
                               `((declare (type fixnum m))
-                                ;; 稳定压缩：非 NaN 依次前移，NaN 收集备用
-                                (let ((w 0))
-                                  (declare (type fixnum w))
+                                ;; 先扫描是否存在 NaN：常见无 NaN 输入只读一遍就进内核，
+                                ;; 省掉稳定压缩整段的写回（含非 NaN 前移与尾部回填）。
+                                (let ((has-nan nil))
                                   (dotimes (i n)
+                                    (declare (type fixnum i))
                                     (let ((x (aref data (+ base i))))
-                                      (if (not (= x x))
-                                          (progn (setf (aref nanv m) x) (incf m))
-                                          (progn (setf (aref data (+ base w)) x)
-                                                 (incf w)))))
-                                  (setf k w))))
+                                      (when (not (= x x))
+                                        (setf has-nan t)
+                                        (return))))
+                                  (if has-nan
+                                      ;; 稳定压缩：非 NaN 依次前移，NaN 收集备用
+                                      (let ((w 0))
+                                        (declare (type fixnum w))
+                                        (dotimes (i n)
+                                          (let ((x (aref data (+ base i))))
+                                            (if (not (= x x))
+                                                (progn (setf (aref nanv m) x) (incf m))
+                                                (progn (setf (aref data (+ base w)) x)
+                                                       (incf w)))))
+                                        (setf k w))
+                                      (setf k n)))))
                           (when (> k 1)
-                            (if (<= k 32)
-                                ;; ---- 插入排序（小 fiber）----
-                                (dotimes (ii (1- k))
-                                  (let* ((i (1+ ii))
-                                         (x (aref data (+ base i)))
-                                         (j (1- i)))
-                                    (declare (type fixnum i j))
-                                    (loop while (and (>= j 0)
-                                                     (< x (aref data (+ base j)))) do
-                                      (setf (aref data (+ base (1+ j))) (aref data (+ base j)))
-                                      (decf j))
-                                    (setf (aref data (+ base (1+ j))) x)))
-                                ;; ---- 归并排序（大 fiber）----
-                                (,msort data aux base k)))
+                            (cond
+                              ;; ---- 插入排序（小 fiber）----
+                              ((<= k 32)
+                               (dotimes (ii (1- k))
+                                 (let* ((i (1+ ii))
+                                        (x (aref data (+ base i)))
+                                        (j (1- i)))
+                                   (declare (type fixnum i j))
+                                   (loop while (and (>= j 0)
+                                                    (< x (aref data (+ base j)))) do
+                                     (setf (aref data (+ base (1+ j))) (aref data (+ base j)))
+                                     (decf j))
+                                   (setf (aref data (+ base (1+ j))) x))))
+                              ;; ---- 基数排序（大 fiber；计数表按需分配一次复用）----
+                              ((>= k +radix-min+)
+                               (unless cnt
+                                 (setf cnt (make-array ,buckets :element-type 'fixnum)))
+                               (,radix-fn data base k aux cnt))
+                              ;; ---- 稳定归并（中等 fiber）----
+                              (t (,msort data aux base k))))
                           ,@(when floatp
                               `((dotimes (i m)
                                   (setf (aref data (+ base k i)) (aref nanv i)))))))))))))
-  (def-sorters %sort-fibers-df %msort-df double-float t)
-  (def-sorters %sort-fibers-sf %msort-sf single-float t)
-  (def-sorters %sort-fibers-i64 %msort-i64 (signed-byte 64) nil)
-  (def-sorters %sort-fibers-i32 %msort-i32 (signed-byte 32) nil))
+  (def-sorters %sort-fibers-df %msort-df double-float t %radix-df 65536)
+  (def-sorters %sort-fibers-sf %msort-sf single-float t %radix-sf 65536)
+  (def-sorters %sort-fibers-i64 %msort-i64 (signed-byte 64) nil %radix-i64 65536)
+  (def-sorters %sort-fibers-i32 %msort-i32 (signed-byte 32) nil %radix-i32 65536))
+
+;; 8/16 位窄整型：无归并路径（256 桶的计数/基数排序从长度 33 起就划算）。
+(macrolet ((def-count-sorter (sorter lt radix-fn)
+             `(defun ,sorter (data n count)
+                "把 DATA 中 COUNT 段、每段长度 N 的连续 fiber 各自原地升序排序。"
+                (declare (optimize (speed 3) (safety 1) (debug 0))
+                         (type (simple-array ,lt (*)) data)
+                         (type fixnum n count))
+                (let ((aux (make-array (max n 1) :element-type ',lt))
+                      (cnt (make-array 256 :element-type 'fixnum)))
+                  (declare (type (simple-array ,lt (*)) aux)
+                           (type (simple-array fixnum (256)) cnt))
+                  (dotimes (c count)
+                    (let ((base (the fixnum (* c n))))
+                      (unless (<= n 1)
+                        (,radix-fn data base n aux cnt))))))))
+  (def-count-sorter %sort-fibers-u8 (unsigned-byte 8) %radix-u8)
+  (def-count-sorter %sort-fibers-i8 (signed-byte 8) %radix-i8)
+  (def-count-sorter %sort-fibers-u16 (unsigned-byte 16) %radix-u16)
+  (def-count-sorter %sort-fibers-i16 (signed-byte 16) %radix-i16))
 
 (defun %sort-fibers (data n count)
   "按 DATA 的实际元素类型分派到对应的 fiber 排序内核；其余类型返回 NIL
@@ -1875,10 +2096,14 @@
           ((equal et 'single-float)     (%sort-fibers-sf data n count) t)
           ((equal et '(signed-byte 64)) (%sort-fibers-i64 data n count) t)
           ((equal et '(signed-byte 32)) (%sort-fibers-i32 data n count) t)
+          ((equal et '(signed-byte 16)) (%sort-fibers-i16 data n count) t)
+          ((equal et '(unsigned-byte 16)) (%sort-fibers-u16 data n count) t)
+          ((equal et '(signed-byte 8))  (%sort-fibers-i8 data n count) t)
+          ;; :bool 与 :uint8 共用 (unsigned-byte 8) 物理存储（§17.1）
+          ((equal et '(unsigned-byte 8)) (%sort-fibers-u8 data n count) t)
           (t nil))))
 
 
-;;; ------------------------------------------------------------------
 ;;; 顺序统计量的公共取数层（median / percentile / quantile / nanmedian 共用）
 ;;;
 ;;; v0.4.3 性能修复：这四个函数原来统一
@@ -1898,7 +2123,12 @@
 ;;; ------------------------------------------------------------------
 
 (defun %sortable-element-type-p (et)
-  (member et '(double-float single-float (signed-byte 64) (signed-byte 32))
+  "元素类型是否在排序内核（基数/归并/计数）支持集内。
+   含 8/16 位窄整型（含 :bool / :uint8 的 (unsigned-byte 8) 物理存储）：
+   此前只有 4 种，窄整型会落回通用 list 路径（1M int8 实测 113ms）。"
+  (member et '(double-float single-float (signed-byte 64) (signed-byte 32)
+               (signed-byte 16) (unsigned-byte 16) (signed-byte 8)
+               (unsigned-byte 8))
           :test #'equal))
 
 ;;; ==================================================================
@@ -2090,7 +2320,8 @@
              `(progn
                 (defun ,name (vals idx n)
                   "对 IDX[0,N) 按 VALS 升序稳定排序（间接归并，就地改 IDX）。"
-                  (declare (type (simple-array ,lt (*)) vals)
+                  (declare (optimize (speed 3) (safety 1) (debug 0))
+                           (type (simple-array ,lt (*)) vals)
                            (type (simple-array (signed-byte 64) (*)) idx)
                            (type fixnum n))
                   (cond
@@ -2145,14 +2376,196 @@
   (def-argsorter %argsort-idx-i64 (signed-byte 64))
   (def-argsorter %argsort-idx-i32 (signed-byte 32)))
 
+;;; ------------------------------------------------------------------
+;;; 间接排序（vt-argsort 的引擎）的基数排序内核
+;;;
+;;; 与上面的值排序同一套键构造与桶结构，只是载荷换成下标数组 IDX：
+;;; 比较依据是 VALS[IDX[i]]，每遍散射时下标与键一起走，天然稳定。
+;;; 语义与归并内核逐位一致：升序、稳定（同值按原下标升序）、NaN 已由
+;;; %argsort-fiber 前置分区压到尾部。
+;;; ------------------------------------------------------------------
+(macrolet
+    ((def-argsort-radix32 (name lt keyf passes buckets dshift)
+       `(defun ,name (vals idx n)
+          "按 VALS 对 IDX[0,N) 做 LSD 基数排序（稳定，就地）。
+           先把键预计算到与下标对齐的 KEY 数组，之后每遍「键 + 下标」同步
+           搬移 —— 不再每遍 `VALS[IDX[i]]` 间接访存（实测是主要瓶颈）。"
+          (declare (optimize (speed 3) (safety 1) (debug 0))
+                   (type (simple-array ,lt (*)) vals)
+                   (type (simple-array (signed-byte 64) (*)) idx)
+                   (type fixnum n))
+          (let ((keys (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (k2   (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (aux  (make-array (max n 1) :element-type '(signed-byte 64)))
+                (cnt  (make-array ,buckets :element-type 'fixnum)))
+            (declare (type (simple-array (unsigned-byte 32) (*)) keys k2)
+                     (type (simple-array (signed-byte 64) (*)) aux)
+                     (type (simple-array fixnum (,buckets)) cnt))
+            ;; 键按 IDX[i] 指向的元素取（IDX 是位置数组；NaN 前置分区会让
+            ;; IDX 跳过 NaN 位置，故不能假设 IDX[i] == i）。
+            (dotimes (i n)
+              (declare (type fixnum i))
+              (let ((v (aref vals (aref idx i))))
+                (setf (aref keys i)
+                      (the (unsigned-byte 32) (logand ,keyf #xffffffff)))))
+            (let ((src idx) (dst aux) (sk keys) (dk k2))
+              (declare (type (simple-array (signed-byte 64) (*)) src dst)
+                       (type (simple-array (unsigned-byte 32) (*)) sk dk))
+              (dotimes (pass ,passes)
+                (let ((shift (the fixnum (* pass ,dshift))))
+                  (declare (type fixnum shift))
+                  (fill cnt 0)
+                  (dotimes (i n)
+                    (declare (type fixnum i))
+                    (let ((d (the fixnum
+                                  (logand (ash (aref sk i) (the fixnum (- shift)))
+                                          ,(1- buckets)))))
+                      (declare (type fixnum d))
+                      (incf (aref cnt d))))
+                  (let ((s 0))
+                    (declare (type fixnum s))
+                    (dotimes (b ,buckets)
+                      (declare (type fixnum b))
+                      (let ((c (aref cnt b)))
+                        (declare (type fixnum c))
+                        (setf (aref cnt b) s)
+                        (incf s c))))
+                  (dotimes (i n)
+                    (declare (type fixnum i))
+                    (let* ((k (aref sk i))
+                           (d (the fixnum
+                                   (logand (ash k (the fixnum (- shift)))
+                                           ,(1- buckets))))
+                           (p (aref cnt d)))
+                      (declare (type fixnum d p))
+                      (setf (aref dk p) k)
+                      (setf (aref dst p) (aref src i))
+                      (setf (aref cnt d) (the fixnum (1+ p))))))
+                (rotatef src dst)
+                (rotatef sk dk))
+              (unless (eq src idx)
+                (replace idx src :start1 0 :end1 n :start2 0 :end2 n))))))
+     (def-argsort-radix64 (name lt khi klo)
+       `(defun ,name (vals idx n)
+          "按 VALS 对 IDX[0,N) 做双键 LSD 基数排序（4 遍 16-bit，稳定）。
+           键拆成 hi/lo 两个 32-bit 数组，与下标三路同步搬移，避免间接访存。"
+          (declare (optimize (speed 3) (safety 1) (debug 0))
+                   (type (simple-array ,lt (*)) vals)
+                   (type (simple-array (signed-byte 64) (*)) idx)
+                   (type fixnum n))
+          (let ((kh  (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (kl  (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (kh2 (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (kl2 (make-array (max n 1) :element-type '(unsigned-byte 32)))
+                (aux (make-array (max n 1) :element-type '(signed-byte 64)))
+                (cnt (make-array 65536 :element-type 'fixnum)))
+            (declare (type (simple-array (unsigned-byte 32) (*)) kh kl kh2 kl2)
+                     (type (simple-array (signed-byte 64) (*)) aux)
+                     (type (simple-array fixnum (65536)) cnt))
+            (dotimes (i n)
+              (declare (type fixnum i))
+              (let ((v (aref vals (aref idx i))))
+                (setf (aref kh i) (the (unsigned-byte 32) (logand ,khi #xffffffff)))
+                (setf (aref kl i) (the (unsigned-byte 32) (logand ,klo #xffffffff)))))
+            (let ((src idx) (dst aux) (sh kh) (sl kl) (dh kh2) (dl kl2))
+              (declare (type (simple-array (signed-byte 64) (*)) src dst)
+                       (type (simple-array (unsigned-byte 32) (*)) sh sl dh dl))
+              (dotimes (pass 4)
+                (let* ((use-lo (< pass 2))
+                       (shift (the fixnum (if (evenp pass) 0 16)))
+                       ;; 每遍只在**循环外**选定「取哪一半做数字」，避免热循环里
+                       ;; 每元素一次分支（1M×4 遍的代价实测明显）。
+                       (dsrc (if use-lo sl sh)))
+                  (declare (type fixnum shift)
+                           (type (simple-array (unsigned-byte 32) (*)) dsrc))
+                  (fill cnt 0)
+                  (dotimes (i n)
+                    (declare (type fixnum i))
+                    (let ((d (the fixnum
+                                  (logand (ash (aref dsrc i) (the fixnum (- shift)))
+                                          #xffff))))
+                      (declare (type fixnum d))
+                      (incf (aref cnt d))))
+                  (let ((s 0))
+                    (declare (type fixnum s))
+                    (dotimes (b 65536)
+                      (declare (type fixnum b))
+                      (let ((c (aref cnt b)))
+                        (declare (type fixnum c))
+                        (setf (aref cnt b) s)
+                        (incf s c))))
+                  (dotimes (i n)
+                    (declare (type fixnum i))
+                    (let* ((d (the fixnum
+                                  (logand (ash (aref dsrc i) (the fixnum (- shift)))
+                                          #xffff)))
+                           (p (aref cnt d)))
+                      (declare (type fixnum d p))
+                      (setf (aref dh p) (aref sh i))
+                      (setf (aref dl p) (aref sl i))
+                      (setf (aref dst p) (aref src i))
+                      (setf (aref cnt d) (the fixnum (1+ p))))))
+                (rotatef src dst)
+                (rotatef sh dh)
+                (rotatef sl dl))
+              (unless (eq src idx)
+                (replace idx src :start1 0 :end1 n :start2 0 :end2 n)))))))
+  (def-argsort-radix32 %argsort-radix-u8 (unsigned-byte 8)
+    (logand v 255) 1 256 8)
+  (def-argsort-radix32 %argsort-radix-i8 (signed-byte 8)
+    (logxor (logand v 255) 128) 1 256 8)
+  (def-argsort-radix32 %argsort-radix-u16 (unsigned-byte 16)
+    (logand v 65535) 2 256 8)
+  (def-argsort-radix32 %argsort-radix-i16 (signed-byte 16)
+    (logxor (logand v 65535) 32768) 2 256 8)
+  (def-argsort-radix32 %argsort-radix-i32 (signed-byte 32)
+    (logxor (logand v #xffffffff) #x80000000) 2 65536 16)
+  (def-argsort-radix32 %argsort-radix-sf single-float
+    (let ((b (sb-kernel:single-float-bits v)))
+      (cond ((zerop v) #x80000000)
+            ((< b 0) (logxor (logand b #xffffffff) #xffffffff))
+            (t (logxor b #x80000000)))) 2 65536 16)
+  (def-argsort-radix64 %argsort-radix-i64 (signed-byte 64)
+    (logxor (logand (ash v -32) #xffffffff) #x80000000)
+    (logand v #xffffffff))
+  (def-argsort-radix64 %argsort-radix-df double-float
+    (let ((b (sb-kernel:double-float-high-bits v)))
+      (if (zerop v) #x80000000
+          (if (< b 0) (logxor (logand b #xffffffff) #xffffffff)
+              (logxor b #x80000000))))
+    (let ((b (sb-kernel:double-float-high-bits v))
+          (l (sb-kernel:double-float-low-bits v)))
+      (if (zerop v) 0
+          (if (< b 0) (logxor l #xffffffff) l)))))
+
 (defun %argsort-dispatch (vals idx n)
   "按 VALS 的元素类型分派间接排序；不支持的类型返回 NIL。"
   (declare (type fixnum n))
   (let ((et (array-element-type vals)))
-    (cond ((equal et 'double-float)     (%argsort-idx-df vals idx n) t)
-          ((equal et 'single-float)     (%argsort-idx-sf vals idx n) t)
-          ((equal et '(signed-byte 64)) (%argsort-idx-i64 vals idx n) t)
-          ((equal et '(signed-byte 32)) (%argsort-idx-i32 vals idx n) t)
+    (cond ((equal et 'double-float)
+           (if (>= n +radix-min+)
+               (%argsort-radix-df vals idx n)
+               (%argsort-idx-df vals idx n))
+           t)
+          ((equal et 'single-float)
+           (if (>= n +radix-min+)
+               (%argsort-radix-sf vals idx n)
+               (%argsort-idx-sf vals idx n))
+           t)
+          ((equal et '(signed-byte 64))
+           (if (>= n +radix-min+)
+               (%argsort-radix-i64 vals idx n)
+               (%argsort-idx-i64 vals idx n))
+           t)
+          ((equal et '(signed-byte 32))
+           (if (>= n +radix-min+)
+               (%argsort-radix-i32 vals idx n)
+               (%argsort-idx-i32 vals idx n))
+           t)
+          ((equal et '(signed-byte 16))  (%argsort-radix-i16 vals idx n) t)
+          ((equal et '(unsigned-byte 16)) (%argsort-radix-u16 vals idx n) t)
+          ((equal et '(signed-byte 8))   (%argsort-radix-i8 vals idx n) t)
+          ((equal et '(unsigned-byte 8)) (%argsort-radix-u8 vals idx n) t)
           (t nil))))
 
 (defun %argsort-fiber (data base stride n)
@@ -2774,6 +3187,25 @@
           (when (%sort-fibers out-data ax-dim
                               (the fixnum (truncate (the fixnum (vt-size result)) ax-dim)))
             (return-from vt-sort result)))
+        ;; ===== 快路径 2：排序轴不是最后一维 =====
+        ;; 先把 AX 转置到末尾（零拷贝视图）再整块连续化，于是每个 fiber 都是
+        ;; 连续 run，直接复用 %sort-fibers 的基数/归并内核，最后转置回原轴序。
+        ;; 旧实现在这里对每个 fiber 走 `vt-numpy-sort` 的 list 路径
+        ;; （1000×1000 :axis 0 实测 44.5ms，numpy 同规模约 1.6ms）。
+        ;; 结果与旧路径逐位一致：排序语义沿 AX，其余轴次序不变。
+        (when (and (> rank 1) (/= ax (1- rank)) (plusp ax-dim))
+          (let* ((perm (append (loop for i from 0 below rank
+                                     unless (= i ax) collect i)
+                               (list ax)))
+                 (invperm (make-list rank :initial-element 0))
+                 (tw (vt-copy (vt-transpose tensor perm))))
+            (declare (type list perm invperm))
+            (loop for i from 0 below rank
+                  for p in perm do (setf (nth p invperm) i))
+            (when (%sort-fibers (vt-data tw) ax-dim
+                                (the fixnum (truncate (the fixnum (vt-size tw)) ax-dim)))
+              (return-from vt-sort
+                (vt-copy (vt-transpose tw invperm))))))
         (labels ((recurse (depth in-ptr out-ptr)
                    (cond ((< depth ax)
                           (let ((dim (nth depth shape))
