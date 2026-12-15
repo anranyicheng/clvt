@@ -436,14 +436,15 @@
 (format t "~%--- 审查修复回归 ---~%")
 
 ;; [P0-1] vt-relu 整数输入曾触发段错误（%relu-double 类型声明被违背）。
-;;       v0.4.1 起整数输入保持整数 dtype（对标 numpy.maximum/torch.relu），
-;;       数值仍与 numpy 一致（负数截断为 0，不再提升 float64）。
+;;       §3.4 约定：所有 nn 激活/损失函数输出恒为浮点，整数输入提升
+;;       :float64（float32 保持 float32），数值为负数截断 0。
 (check "P0-1 relu int64"  '(1d0 2d0 3d0 4d0)
        (vt-relu (vt-asarray '(1 2 3 4) :dtype :int64)))
 (check "P0-1 relu int64 负数截断" '(0d0 0d0 3d0)
        (vt-relu (vt-asarray '(-1 -2 3) :dtype :int64)))
+;; §3.4：激活函数输出恒为浮点，整数输入提升 :float64（与 docstring 一致）。
 (check-true "P0-1 relu int64 dtype"
-            (eq :int64 (vt-dtype (vt-relu (vt-asarray '(1 2 3) :dtype :int64)))))
+            (eq :float64 (vt-dtype (vt-relu (vt-asarray '(1 2 3) :dtype :int64)))))
 (check "P0-1 relu int32 2d" '((1d0 0d0) (0d0 4d0))
        (vt-relu (vt-from-array #2A((1 -2)(-3 4)) :dtype :int32)))
 (check "P0-1 relu float32 保持" '(1.0 2.0 0.0)

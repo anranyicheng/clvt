@@ -272,7 +272,7 @@
     (report "vt-take-along-axis 复数仍可用"
             (eq (vt-dtype (vt-take-along-axis
                            (vt-reshape (vt-full '(12) #C(1.0d0 1.0d0)) '(3 4))
-                           (vt-from-array #2A((0 2)(1 3)(0 0))) 1))
+                           (vt-from-sequence '((0 2) (1 3) (0 0)) :dtype :int64) 1))
                 :complex128))
     (report "vt-compress 复数仍可用"
             (eq (vt-dtype (vt-compress '(1 0 1) z)) :complex128))

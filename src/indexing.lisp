@@ -404,9 +404,12 @@
   (let ((target-view (apply #'vt-slice vt specs)))
     (if (null (vt-shape target-view))
         (let ((scalar (cond ((numberp value) value)
+                            ;; T/NIL 是合法标量值（§17.10.8 值位置）：
+                            ;; :bool 目标真值化为 1/0，数值目标按 1/0 转换。
+                            ((or (eq value t) (null value)) value)
                             ((vt-p value)
                              (if (null (vt-shape value))
-                                 (aref (vt-data value) (vt-offset value))
+                                 (%vt-ref-raw value)
                                  (error "cannot assign tensor ~a to scalar slice"
                                         (vt-shape value))))
                             (t (error "invalid value ~a for scalar slice" value)))))
@@ -746,7 +749,13 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
         (let ((et (array-element-type data)))
           (cond
             ;; ① 已是 int64 且 offset=0 → 零拷贝
-            ((and (equal et '(signed-byte 64)) (zerop off))
+            ;; 必须同时要求 DATA 长度与逻辑元素数相等：形状更窄的视图
+            ;; （如 (vt-view 长度4数组 '(2)) 或 offset=0 的切片）仍满足
+            ;; contiguous-p 且 offset=0，但 DATA 后面还有不属于这个张量的
+            ;; 元素。直接返回 DATA 会让下游（%PUT-FLAT-CONTIGUOUS 等按
+            ;; (length ia) 迭代）读到多余的旧数据，写入错位。
+            ((and (equal et '(signed-byte 64)) (zerop off)
+                  (= (length data) len))
              data)
             ;; ② 按元素类型特化地搬一遍
             (t
@@ -1396,20 +1405,34 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
     ;; 使标量 choice / 标量条件参与广播（对标 numpy.select）。
     (let* ((conds   (mapcar #'ensure-vt condlist))
            (choices (mapcar #'ensure-vt choicelist))
+           ;; 默认值可以是标量、T/NIL、张量或序列（§17.10.8 值位置）。
+           ;; T/NIL 按 :bool 的 0/1 张量参与提升（np.select(..., default=False)
+           ;; 结果为 bool）；NIL 在这里是「假」而不是空表。
+           (default-vt (cond ((or (eq default t) (null default))
+                              (ensure-vt (if default 1 0) :dtype :bool))
+                             (t (ensure-vt default))))
+           ;; 默认值的形状也要参与广播（numpy 同样广播 default）。
            (broadcast-shape (apply #'vt-broadcast-shapes
                                    (append (mapcar #'vt-shape conds)
-                                           (mapcar #'vt-shape choices))))
-           ;; 默认值类型：整数按 int64，浮点按 float64（足够安全）
-           (default-dtype (if (integerp default) :int64 :float64))
-           ;; 所有可能值（choicelist + 默认值）的类型提升
-           (result-dtype (apply #'vt-promote-type
-                                (append (mapcar #'vt-dtype choices)
-                                        (list default-dtype))))
-           (result (vt-full broadcast-shape default :dtype result-dtype)))
+                                           (mapcar #'vt-shape choices)
+                                           (list (vt-shape default-vt)))))
+           ;; 所有可能值（choicelist + 默认值）按 NEP 50 一次提升：
+           ;; 弱标量（Lisp 数）只贡献种类 —— 原实现用
+           ;; (if (integerp default) :int64 :float64) 把标量默认值当成全强度
+           ;; 张量，既把 f32 数组+整数默认值升成 f64，又会丢失复数默认值的
+           ;; 虚部（复数被 — 错误地 — 判成 float64）。
+           (kinds (append (mapcar #'%scalar-kind choicelist)
+                          (list (%scalar-kind default))))
+           (dtypes (append (mapcar #'vt-dtype choices)
+                           (list (vt-dtype default-vt))))
+           (result-dtype (%op-final-dtype kinds dtypes))
+           ;; 默认值先落到结果 dtype，再广播到最终形状（不预先分配满数组）。
+           (result (vt-broadcast-to (vt-astype default-vt result-dtype)
+                                    broadcast-shape)))
       (loop for i from (1- n) downto 0
             for cond = (nth i conds)
             for choice = (nth i choices)
-            do (setf result (vt-where cond choice result)))
+            do (setf result (vt-where cond choice result :dtype result-dtype)))
       result)))
 
 (defun %gather-at-flat (flat idx limit)
@@ -1584,10 +1607,14 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
   "在有序数组中查找插入点。返回形状与 VALUES 相同的 int64 张量（NumPy 语义）。
    SIDE 为 :left（默认，返回第一个 >= val 的位置）或 :right（第一个 > val）。
    v0.4.4 性能修复：改为按元素类型特化的二分内核（原 248ms → 见下）。"
+  ;; 边界归一：TENSOR/VALUES 可为 list/标量（原实现对 list 直接
+  ;; (vt-flatten tensor) 抛 `The value (1.0d0 …) is not of type CLVT:VT`）。
+  (setf tensor (ensure-vt tensor)
+        values (ensure-vt values))
   (when (%cx-any-p tensor values)
     (return-from vt-searchsorted (%cx-op-searchsorted tensor values :side side)))
   (let* ((flat (vt-contiguous (vt-flatten tensor)))
-         (val-vt (ensure-vt values))
+         (val-vt values)
          (out-shape (vt-shape val-vt))
          (v-flat (vt-contiguous (vt-flatten val-vt)))
          (nd (vt-size flat))
@@ -1620,6 +1647,19 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
               :strides (vt-compute-strides out-shape)
               :offset 0 :dtype :int64)))
 
+(defun %bincount-check-x (x op-name)
+  "VT-BINCOUNT 输入必须是整数（含布尔）或空数组。
+   非空浮点/复数输入报错 —— 原先浮点走 TRUNCATE 后拿浮点最大值去
+   `(make-array (1+ maxval))`，报出的是 `The value 3.0d0 is not of type
+   (OR LIST (UNSIGNED-BYTE 44))` 这种内部类型错误（numpy 对 float 数组
+   抛 TypeError: Cannot cast ... to int64）。"
+  (when (and (plusp (vt-size x))
+             (not (or (eq (vt-dtype x) :bool)
+                      (vt-int-dtype-p (vt-dtype x))
+                      (vt-unsigned-dtype-p (vt-dtype x)))))
+    (error "~a: x 必须为整数类型，收到 ~a（numpy 同样拒绝浮点/复数输入）"
+           op-name (vt-dtype x))))
+
 (defun %bincount-weighted (x weights minlength)
   "VT-BINCOUNT 的 WEIGHTS 分支。对标 numpy.bincount(x, weights=w)：
    结果 dtype **恒为 float64**，即使 weights 本身是整型或布尔也如此 ——
@@ -1628,11 +1668,16 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
    负数权重允许（加权直方图常见）。
    复数 weights 报错：numpy 在这里直接 TypeError（无法 cast 到 float64），
    本库同样拒绝而不是给出一个 numpy 给不出的结果。"
-  (let* ((flat (vt-flatten x))
-         (wf (vt-flatten (ensure-vt weights)))
-         (n (vt-size flat))
-         (maxval (if (zerop n) -1 (%item-number (vt-amax flat))))
-         (size (max (1+ maxval) minlength)))
+  (let ((xv (ensure-vt x)))
+    (%bincount-check-x xv "vt-bincount")
+    (unless (and (integerp minlength) (>= minlength 0))
+      (error "vt-bincount: minlength 必须为非负整数，收到 ~a（numpy 抛 ValueError: 'minlength' must not be negative）"
+             minlength))
+    (let* ((flat (vt-flatten xv))
+           (wf (vt-flatten (ensure-vt weights)))
+           (n (vt-size flat))
+           (maxval (if (zerop n) -1 (%item-number (vt-amax flat))))
+           (size (max (1+ maxval) minlength)))
     (unless (= n (vt-size wf))
       (error "vt-bincount: weights 的元素数 (~a) 与 x 的元素数 (~a) 不一致（numpy 同样要求同形）"
              (vt-size wf) n))
@@ -1650,8 +1695,8 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
               (error "vt-bincount: 索引 ~a 越界（须 0 <= x < ~a）" idx size))
             (incf (aref res idx) (aref wdata i)))
           (incf i)))
-      (%make-vt :data res :shape (list size) :strides '(1)
-                :offset 0 :dtype :float64))))
+        (%make-vt :data res :shape (list size) :strides '(1)
+                  :offset 0 :dtype :float64)))))
 
 (defun vt-bincount (x &key (minlength 0) weights)
   "统计非负整数出现次数。
@@ -1668,17 +1713,22 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
         ; => (0.0 0.75 0.0 2.0)"
   (when (%cx-reject x)
     (error "vt-bincount: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
-  (when weights
-    (return-from vt-bincount (%bincount-weighted x weights minlength)))
-  (let* ((flat (vt-flatten x))
-         ;; :bool 的 VT-ITEM 给 T/NIL（§17.8），这里要的是数值：numpy 接受
-         ;; 布尔输入（np.bincount([True False]) → [1 1]），走 %ITEM-NUMBER。
-         (maxval (if (zerop (vt-size flat))
-                     -1
-                     (%item-number (vt-amax flat))))
-         (size (max (1+ maxval) minlength))
-         (result (make-array size :element-type '(signed-byte 64)
-                                  :initial-element 0)))
+  (unless (and (integerp minlength) (>= minlength 0))
+    (error "vt-bincount: minlength 必须为非负整数，收到 ~a（numpy 抛 ValueError: 'minlength' must not be negative）"
+           minlength))
+  (let ((xv (ensure-vt x)))
+    (%bincount-check-x xv "vt-bincount")
+    (when weights
+      (return-from vt-bincount (%bincount-weighted xv weights minlength)))
+    (let* ((flat (vt-flatten xv))
+           ;; :bool 的 VT-ITEM 给 T/NIL（§17.8），这里要的是数值：numpy 接受
+           ;; 布尔输入（np.bincount([True False]) → [1 1]），走 %ITEM-NUMBER。
+           (maxval (if (zerop (vt-size flat))
+                       -1
+                       (%item-number (vt-amax flat))))
+           (size (max (1+ maxval) minlength))
+           (result (make-array size :element-type '(signed-byte 64)
+                                    :initial-element 0)))
     ;; v0.4.8 性能修复：原实现用 VT-DO-EACH 遍历（通用迭代器，每元素一次
     ;; 闭包/宏展开的通用取值 + TRUNCATE 泛型调用）。1M 元素实测 28277us
     ;; （numpy.bincount 3757us）。FLAT 已是 1-D 连续副本，直接按元素类型
@@ -1713,19 +1763,50 @@ numpy 对空 *list* 同样放行（np.take(a, []) → 空结果、a.put([], [])
                    (when (or (minusp idx) (>= idx size))
                      (error "vt-bincount: 索引 ~a 越界" idx))
                    (incf (aref result idx)))))))))
-    (%make-vt :data result :shape (list size) :strides '(1)
-              :offset 0 :dtype :int64)))
+      (%make-vt :data result :shape (list size) :strides '(1)
+                :offset 0 :dtype :int64))))
 
 (defun %bins-monotonicity (data n)
-  "numpy._monotonicity：返回 1（单调不减）/ -1（单调不增）/ 0（都不是）。
-   全相等、长度 0 或 1 均视为 1（与 numpy 实测一致：np.digitize 不报错）。"
-  (let ((inc t) (dec t))
-    (loop for i from 1 below n
-          for prev = (aref data (1- i))
-          for cur = (aref data i)
-          do (cond ((< prev cur) (setf dec nil))
-                   ((> prev cur) (setf inc nil))))
-    (cond (inc 1) (dec -1) (t 0))))
+  "numpy._monotonicity 的逐字移植（含 NaN 行为）：返回 1（单调不减）/
+   -1（单调不增）/ 0（都不是）。全相等、长度 0 或 1 均视为 1。
+
+   移植自 numpy 2.4.6 `check_array_monotonic`：先跳过开头连续相等项，
+   再用**第一对不相等元素**的方向决定检查哪一侧，循环里只用单方向比较。
+   NaN 参与比较全为假，于是落到「不增」分支并沿该方向判定 —— 这解释了
+   numpy 对 [1, nan, 3] 给 -1、对 [1, 2, nan] 给 1 等看似反直觉的结果；
+   原实现的对称双标志写法在含 NaN bins 时还会在 `(< prev cur)` 处直接
+   抛 FLOATING-POINT-INVALID-OPERATION（numpy 不报错而是返回索引）。"
+  (with-float-safe
+    (cond ((<= n 0) 1)
+          (t
+           (let ((last (aref data 0))
+                 (i 1))
+             (declare (type fixnum i))
+             ;; 跳过开头连续相等项（NaN 不等于任何值，循环立即停）
+             (loop while (and (< i n) (= (aref data i) last))
+                   do (incf i))
+             (if (= i n)
+                 1
+                 (let ((next (aref data i)))
+                   (if (< last next)
+                       ;; 可能单调不减
+                       (progn
+                         (setf i (1+ i))
+                         (loop while (< i n)
+                               do (setf last next next (aref data i))
+                                  (when (> last next)
+                                    (return-from %bins-monotonicity 0))
+                                  (incf i))
+                         1)
+                       ;; 可能单调不增（含 last 与 next 无序的 NaN 情形）
+                       (progn
+                         (setf i (1+ i))
+                         (loop while (< i n)
+                               do (setf last next next (aref data i))
+                                  (when (< last next)
+                                    (return-from %bins-monotonicity 0))
+                                  (incf i))
+                         -1)))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; digitize 的二分内核（v0.4.20 性能修复）

@@ -390,6 +390,7 @@
    返回新数组）。此前在 shift 取模后为 0（含 shift=0、shift 为轴长
    整数倍）或轴长为 0 时直接返回入参 `vt` 本身，调用者对结果的就地写入
    会写穿到输入张量。"
+  (setf vt (ensure-vt vt))
   (let ((shift-list (if (listp shift) shift (list shift))))
     (cond
       ;; axis 为列表：逐轴滚动
@@ -832,6 +833,7 @@ v0.4.2 起支持，此前负索引/越界直接报错）。规约后 end < start
   ;; 独立成 (when ... (return-from ...)) 是有意的：不改动下方既有分支
   ;; 的嵌套层次，回退/审查都只需看这一段。
   ;; ================================================================
+  (setf vt (ensure-vt vt))
   (when (%cx-any-p vt repeats)
     (return-from vt-repeat (%cx-op-repeat vt repeats :axis axis)))
   (when (and (null axis) (integerp repeats))
@@ -966,6 +968,7 @@ v0.4.2 起支持，此前负索引/越界直接报错）。规约后 end < start
      (vt-tile x '(2 3))     ≡ np.tile(x, (2, 3))
      (vt-tile x '(0 2))     → 空张量 shape=(0 2*cols)（不报错）
      (vt-tile x '(2 -1))    → 报错：reps 不能为负"
+  (setf vt (ensure-vt vt))
   (let* ((sh (vt-shape vt))
          (reps-list (if (listp reps) reps (list reps)))
          (ndim (max (length sh) (length reps-list)))

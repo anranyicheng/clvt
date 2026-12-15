@@ -6,12 +6,14 @@
 ;;; ------------------------------------------------------------------
 (defun vt-fliplr (vt)
   "左右翻转（沿最后一个轴），对标 np.fliplr。"
+  (setf vt (ensure-vt vt))
   (let ((rank (length (vt-shape vt))))
     (when (< rank 2) (error "vt-fliplr requires at least 2D tensor"))
     (vt-flip vt :axis (1- rank))))
 
 (defun vt-flipud (vt)
   "上下翻转（沿第0轴），对标 np.flipud。"
+  (setf vt (ensure-vt vt))
   (let ((rank (length (vt-shape vt))))
     (when (< rank 1) (error "vt-flipud requires at least 1D tensor"))
     (vt-flip vt :axis 0)))
@@ -426,7 +428,8 @@
     ;; 报错归因到了用户从没调用的函数上（实测于 §17.10.15）。
     (error "vt-standardize: 标准化结果必须为浮点 dtype，收到 ~a~@[（:bool 也是非浮点）~]"
            dtype (eq dtype :bool)))
-  (let* ((final-dtype (or dtype
+  (let* ((vt (ensure-vt vt))
+         (final-dtype (or dtype
                           (if (eq (vt-dtype vt) :float32) :float32 :float64)))
          (m (vt-mean vt :axis axis :keepdims t :dtype final-dtype))
          (s (vt-std vt :axis axis :keepdims t :ddof ddof :dtype final-dtype))
@@ -448,7 +451,10 @@
    - 与输入张量的尾部维度逐一相等。
    例如 vt-shape=(2,3,4) 时 normalized-shape 可为 (4)、(3,4)、(2,3,4)。
    gamma / beta 的形状必须严格等于 normalized-shape。"
-  (let* ((in-shape (vt-shape vt))
+  (let* ((vt (ensure-vt vt))
+         (gamma (and gamma (ensure-vt gamma)))
+         (beta (and beta (ensure-vt beta)))
+         (in-shape (vt-shape vt))
          (rank (length in-shape))
          (ndim (length normalized-shape)))
 

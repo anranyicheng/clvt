@@ -29,11 +29,10 @@
    执行层（§7.4.14）：原先写成匿名 lambda 交给 `vt-map`，逐元素一次 funcall
    + 泛型 aref，1M 元素 41 ms（numpy.clip 0.7 ms）。改具名 inline 算子后走
    `vt-fast-map` 的三元内联循环；标量边界由 `%WEAK-CAST1` 对齐到结果 dtype。"
-  (vt-fast-map #'%op-clip3
-               (ensure-vt tensor)
-               (ensure-vt vmin)
-               (ensure-vt vmax)
-               :dtype dtype :out out))
+  ;; 不能先 ensure-vt：vt-fast-map 靠**原始实参**判断谁是弱标量（§16.31），
+  ;; 预先 ensure 后 f32 张量 + 整数标量 0/1 会按张量提升成 float64
+  ;; （numpy 保持 float32）。vt-fast-map 内部自己会 ensure-vt。
+  (vt-fast-map #'%op-clip3 tensor vmin vmax :dtype dtype :out out))
 
 ;;; ------------------------------------------------------------------
 ;;; pytorch 风格别名
@@ -556,6 +555,7 @@
      (vt-topk x 3 :sorted nil) => values=[5, 9, 6], indices=[4, 5, 7]
      (vt-topk x 3 :largest nil)
                                => values=[1, 1, 2], indices=[1, 3, 6]"
+  (setf tensor (ensure-vt tensor))
   (let* ((shape (vt-shape tensor))
          (rank (length shape))
          (ax (vt-normalize-axis axis rank))

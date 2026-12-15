@@ -237,11 +237,11 @@
            (= (imagpart x) (imagpart y)))
       (= x y)))
 
-(defun %axis-row-lessp (data i j m)
-  "行 I 是否字典序小于行 J（两行各 M 个元素，行在 DATA 中连续）。"
-  (declare (type (simple-array * (*)) data) (type fixnum i j m))
-  (let ((bi (the fixnum (* i m)))
-        (bj (the fixnum (* j m))))
+(defun %axis-row-lessp (data off i j m)
+  "行 I 是否字典序小于行 J（两行各 M 个元素，从 DATA 的 OFF 起连续）。"
+  (declare (type (simple-array * (*)) data) (type fixnum off i j m))
+  (let ((bi (the fixnum (+ off (* i m))))
+        (bj (the fixnum (+ off (* j m)))))
     (declare (type fixnum bi bj))
     (dotimes (k m nil)
       (let ((x (aref data (the fixnum (+ bi k))))
@@ -250,11 +250,11 @@
               ((%axis-elem-lessp x y) (return t))
               (t (return nil)))))))
 
-(defun %axis-row-eq-p (data i j m)
+(defun %axis-row-eq-p (data off i j m)
   "两行是否逐元素严格相等（全部相等才算重复行）。"
-  (declare (type (simple-array * (*)) data) (type fixnum i j m))
-  (let ((bi (the fixnum (* i m)))
-        (bj (the fixnum (* j m))))
+  (declare (type (simple-array * (*)) data) (type fixnum off i j m))
+  (let ((bi (the fixnum (+ off (* i m))))
+        (bj (the fixnum (+ off (* j m)))))
     (declare (type fixnum bi bj))
     (dotimes (k m t)
       (unless (%axis-elem-eq (aref data (the fixnum (+ bi k)))
@@ -271,6 +271,11 @@
            (perm (cons ax (loop for i below rank unless (= i ax) collect i)))
            (moved (vt-contiguous (vt-transpose tensor perm)))
            (data (vt-data moved))
+           ;; VT-CONTIGUOUS 对「步长已连续但 offset≠0」的视图原样返回，
+           ;; 所以读取时必须带上 moved 的 offset。原实现漏了它：
+           ;; base=((1 2)(1 2)(3 4)) 的切片 ((1 2)(3 4)) 去重后只剩一行
+           ;; （读到的是 base 前两行 ((1 2)(1 2))）。
+           (off (the fixnum (vt-offset moved)))
            (n (first (vt-shape moved)))
            (m (if (zerop n) 0 (the fixnum (floor (vt-size moved) n))))
            (dt (vt-dtype tensor))
@@ -278,7 +283,7 @@
                                 :initial-contents (loop for i below n collect i)))
            ;; STABLE-SORT：同值行保持输入顺序 → 组首 = 首次出现（numpy 语义）
            (sorted (stable-sort order
-                                (lambda (i j) (%axis-row-lessp data i j m))))
+                                (lambda (i j) (%axis-row-lessp data off i j m))))
            (uniq-rows (make-array (max n 1) :element-type 'fixnum))
            (cnts (make-array (max n 1) :element-type '(signed-byte 64)))
            (inv (when return-inverse
@@ -290,7 +295,8 @@
         (let* ((start pos)
                (row (aref sorted pos)))
           (incf pos)
-          (loop while (and (< pos n) (%axis-row-eq-p data row (aref sorted pos) m))
+          (loop while (and (< pos n)
+                           (%axis-row-eq-p data off row (aref sorted pos) m))
                 do (incf pos))
           (setf (aref uniq-rows u) row)
           (setf (aref cnts u) (the fixnum (- pos start)))
@@ -308,7 +314,7 @@
                          (coerce v 'list))))
         (dotimes (i u)
           (declare (type fixnum i))
-          (let ((src (the fixnum (* (aref uniq-rows i) m)))
+          (let ((src (the fixnum (+ off (* (aref uniq-rows i) m))))
                 (dst (the fixnum (* i m))))
             (declare (type fixnum src dst))
             (dotimes (k m)

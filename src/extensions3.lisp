@@ -313,8 +313,15 @@
         => [[1][4]]
         (vt-take-along-axis (vt-from-array #2A((1 2)(3 4))) (vt-from-array #2A((0)(0))) 0)
         => [[1 2][1 2]]"
-  (let* ((shape (vt-shape tensor))
+  (let* ((tensor (ensure-vt tensor))
+         (indices (ensure-vt indices))
+         (shape (vt-shape tensor))
          (rank (length shape)))
+    ;; 索引 dtype 契约（与 vt-take / vt-put / vt-choose 同一条）：
+    ;; 非空浮点索引报错。原实现直接 (vt-astype indices :int64)，
+    ;; 浮点索引被静默截断（numpy 抛 IndexError: 'indices' must be an
+    ;; integer array）。空索引仍放行。
+    (%check-integer-index "vt-take-along-axis" indices)
     (unless (= rank (vt-order indices))
       (error "vt-take-along-axis: indices 与 arr 必须维度数相同（~a vs ~a）"
              (vt-order indices) rank))
@@ -518,8 +525,12 @@
    （与 numpy.put 一致），两者不一致属历史遗留。
    示例：(vt-put-along-axis (vt-from-array #2A((1 2)(3 4))) (vt-from-array #2A((0)(1))) (vt-full '(2 1) 9) 1)
         => [[9 2][3 9]]"
-  (let* ((shape (vt-shape tensor))
+  (let* ((tensor (ensure-vt tensor))
+         (indices (ensure-vt indices))
+         (values (ensure-vt values))
+         (shape (vt-shape tensor))
          (rank (length shape)))
+    (%check-integer-index "vt-put-along-axis" indices)
     (unless (= rank (vt-order indices))
       (error "vt-put-along-axis: indices 与 arr 必须维度数相同"))
     (let* ((ax (vt-normalize-axis axis rank))
@@ -537,7 +548,10 @@
       (let* ((idx (vt-ravel (vt-astype indices :int64)))
              (ax-dim (nth ax shape))
              (isize (vt-size indices))
-             (val-flat (vt-ravel values))
+             ;; 用 VT-FLATTEN（恒为连续、offset=0 的副本）而不是 VT-RAVEL：
+             ;; 后者对连续视图保留 offset，配合裸下标读取会错位。
+             (val-flat (vt-flatten values))
+             (out-dtype (vt-dtype out))
              (strides (vt-strides out))
              (out-data (vt-data out))
              (out-off (vt-offset out)))
@@ -563,8 +577,12 @@
                            (if (= d rank)
                                (let ((tcoords (copy-list coords)))
                                  (setf (nth ax tcoords) sel)
+                                 ;; numpy.put_along_axis 按目标 dtype 转换 values；
+                                 ;; 直接把异类型值写进 specialized-array 会抛
+                                 ;; 类型错误（如 float64 写入 int64 缓冲）。
                                  (setf (aref out-data (+ out-off (lin tcoords shape strides)))
-                                       (%vt-ref-raw val-flat linear)))
+                                       (vt-cast (%vt-ref-raw val-flat linear)
+                                                out-dtype)))
                                (if (= d ax)
                                    (progn (setf (nth d coords) (nth d icoords))
                                           (put (1+ d) coords))
@@ -769,23 +787,29 @@
            (dlen (min rows cols))
            (rank-1 (= rank 2))
            (batch (if rank-1 1 (reduce #'* (subseq shape 0 (- rank 2)))))
-           ;; 目标为 :bool 时 T/NIL 是**标量值**（§17.10.8）。不加这一条就会
-           ;; 落进序列分支：`(ensure-vt t)` 是 0 维、`vt-ravel` 后只剩 1 个
-           ;; 元素，于是 `(vt-fill-diagonal m t)` 只填对角线第一个位置。
+           ;; T/NIL 在任何 dtype 下都是标量值（§17.10.8：T→1、NIL→0）。
+           ;; 不加这一条就会落进序列分支：`(ensure-vt t)` 是 0 维、
+           ;; `vt-ravel` 后只剩 1 个元素，于是 `(vt-fill-diagonal m t)`
+           ;; 只填对角线第一个位置，其余位置拿到 NIL 才报错。
            (scalar-p (or (numberp value)
-                         (and (eq (vt-dtype tensor) :bool)
-                              (or (eq value t) (null value)))))
+                         (eq value t)
+                         (null value)))
+           ;; 按原始值提取序列元素（不再经 :int64 中转）：原实现
+           ;; `(vt-astype … :int64)` 把浮点序列 1.5/2.5 截成 1/2，
+           ;; 写进 float64 对角线后小数部分消失。
            (vals (cond (scalar-p nil)
-                       (t (coerce (vt-data (vt-astype
-                                            (vt-ravel (ensure-vt
-                                                       value
-                                                       :dtype (and (eq (vt-dtype tensor) :bool)
-                                                                   :bool)))
-                                            :int64))
-                                  'list)))))
+                       (t (let ((vf (vt-flatten
+                                     (ensure-vt
+                                      value
+                                      :dtype (and (eq (vt-dtype tensor) :bool)
+                                                  :bool)))))
+                            (loop for i below (vt-size vf)
+                                  collect (%vt-ref-raw vf i)))))))
       (when (and vals (> (length vals) dlen) (not wrap))
         (error "vt-fill-diagonal: value 长度 ~a 超过对角线长度 ~a"
                (length vals) dlen))
+      (when (and vals (zerop (length vals)) (plusp dlen))
+        (error "vt-fill-diagonal: value 序列为空，无法填充长度为 ~a 的对角线" dlen))
       (let ((in-data (vt-data tensor))
             (in-off (vt-offset tensor))
             (in-strs (vt-strides tensor)))
@@ -1018,84 +1042,130 @@
   (vt-fast-map #'%pred-signbit (ensure-vt tensor :dtype :float64)
                :out out :dtype :bool))
 
-(declaim (inline %e3-nextafter))
-(defun %e3-nextafter (a b)
-  "标量 nextafter（对标 numpy.nextafter）：返回朝 B 方向的次可表示 double。"
-  (let ((af (coerce a 'double-float)) (bf (coerce b 'double-float)))
+;;; ------------------------------------------------------------------
+;;; nextafter / spacing：按元素自身的 IEEE 精度做位级一步
+;;; ------------------------------------------------------------------
+;;; 原实现用「加上 x*eps」近似 nextafter：对 1.5 会跨 2 ulp（1.5+1.5eps 舍入到
+;;; 2 格），对 f32 输入更是在 double 里走一步再降回 f32 —— 结果原地不动
+;;; （nextafter(f32 1.0, 2.0) 仍是 1.0，numpy 是 1.0000001）。spacing 同样
+;;; 用近似式且强制 float64，1.5 给出 2×ulp、f32 输入输出 dtype 也错了。
+;;; 这里改为 IEEE 754 位模式 ±1（nextafter）与 nextafter(|x|,+inf)-|x|
+;;; （spacing），f32/f64 各自在自身精度上操作。
+
+(declaim (inline %e3-nextafter-df %e3-nextafter-sf))
+
+(defun %e3-nextafter-df (a b)
+  "double-float 的标量 nextafter（IEEE 位级 ±1，含 ±0 / 次正规 / ±Inf / NaN）。"
+  (let ((af (coerce a 'double-float))
+        (bf (coerce b 'double-float)))
+    (declare (type double-float af bf))
     (cond ((%nan-p af) af)
           ((%nan-p bf) bf)
           ((= af bf) bf)
-          ((zerop af) (if (plusp bf) 5.0d-324 -5.0d-324))
-          ((or (%pos-inf-p af) (%neg-inf-p af)) af)
-          ((< af bf)
-           (if (plusp af)
-               (+ af (* (abs af) 2.220446049250313d-16))
-               (+ af (* (abs af) 1.1102230246251565d-16))))
+          ((zerop af)
+           (if (< (sb-kernel:double-float-bits bf) 0)
+               (sb-kernel:make-double-float -2147483648 1) ; -最小次正规数
+               (sb-kernel:make-double-float 0 1)))         ; +最小次正规数
           (t
-           (if (plusp af)
-               (- af (* (abs af) 1.1102230246251565d-16))
-               (- af (* (abs af) 2.220446049250313d-16)))))))
+           (let* ((abits (sb-kernel:double-float-bits af))
+                  (neg (< abits 0))
+                  (mag (logand abits #x7fffffffffffffff))
+                  (inc (if neg (< bf af) (> bf af)))
+                  (newmag (if inc (1+ mag) (1- mag)))
+                  (bits (if neg (- newmag #x8000000000000000) newmag)))
+             (sb-kernel:make-double-float
+              (ash bits -32) (logand bits #xffffffff)))))))
+
+(defun %e3-nextafter-sf (a b)
+  "single-float 的标量 nextafter（在单精度位模式上 ±1）。"
+  (let ((af (coerce a 'single-float))
+        (bf (coerce b 'single-float)))
+    (declare (type single-float af bf))
+    (cond ((%nan-p af) af)
+          ((%nan-p bf) bf)
+          ((= af bf) bf)
+          ((zerop af)
+           (if (< (sb-kernel:single-float-bits bf) 0)
+               (sb-kernel:make-single-float (- 1 #x80000000))
+               (sb-kernel:make-single-float 1)))
+          (t
+           (let* ((abits (sb-kernel:single-float-bits af))
+                  (neg (< abits 0))
+                  (mag (logand abits #x7fffffff))
+                  (inc (if neg (< bf af) (> bf af)))
+                  (newmag (if inc (1+ mag) (1- mag)))
+                  (bits (if neg (- newmag #x80000000) newmag)))
+             (sb-kernel:make-single-float bits))))))
 
 (defun vt-nextafter (x y &key out dtype)
   "逐元素「朝 Y 方向的最近可表示浮点数」（对标 numpy.nextafter）。
-   以 double-float 精度计算。:out 契约同 vt-abs（支持广播）。
+   结果 dtype 按 NEP 50 取输入宽度（float32 进 float32 出），并在该精度上
+   走相邻浮点；:out 契约同 vt-abs（支持广播）。
    示例：(vt-item (vt-nextafter 1.0d0 2.0d0)) => 1.0000000000000002d0
    打印按 6 位有效数字显示为 `1.0`（§17.10.19）：要看出一格之差的差别，
    必须取标量值而不是读打印结果。"
-    (when (%cx-reject x y)
+  (when (%cx-reject x y)
     (error "vt-nextafter: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
-  ;; 性能：原来是 (lambda (a b) ...) → vt-map 的 funcall 路径（1M 元素
-  ;; 实测 270ms）。%e3-nextafter 已是 inline 函数，直接用 vt-fast-map
-  ;; 内联成二元特化循环；仅结果 dtype 为 :float32（需要先降精度）保留
-  ;; 通用路径，保证「double 精度计算、输出降精度」的既有语义不变。
-  ;; 结果 dtype 走 %e3-double-result-dtype：原先把 in-dtype 硬编码成
-  ;; :float64，于是 f32 张量哪怕两侧都是 f32 也返回 float64（§16.31）。
   (let* ((xo (ensure-vt x))
          (yo (ensure-vt y))
-         (xv (%coerce-float-input xo :float64))
-         (yv (%coerce-float-input yo :float64))
          (dt (%e3-double-result-dtype dtype x xo y yo)))
     (if (eq dt :float32)
-        (vt-map #'%e3-nextafter xv yv :out out :dtype dt)
-        (vt-fast-map #'%e3-nextafter xv yv :out out :dtype dt))))
+        ;; 单精度结果：输入先收敛到 single，再在单精度位模式上走一步。
+        ;; （不能在 double 里取 nextafter 再降精度：double 的一格远小于
+        ;;   single 的一格，降回后往往还是原值。）
+        (vt-fast-map #'%e3-nextafter-sf
+                     (%coerce-float-input xo :float32)
+                     (%coerce-float-input yo :float32)
+                     :out out :dtype dt)
+        (vt-fast-map #'%e3-nextafter-df
+                     (%coerce-float-input xo :float64)
+                     (%coerce-float-input yo :float64)
+                     :out out :dtype dt))))
 
-(declaim (inline %e3-op-spacing-df))
+(declaim (inline %e3-op-spacing-df %e3-op-spacing-sf))
+
 (defun %e3-op-spacing-df (x)
-  "spacing 的 double 算子：nextafter(|x|, +inf) - |x| 的展开式。
+  "double 版 spacing：nextafter(|x|, +inf) - |x|（NaN / ±Inf / ±0 特例同 numpy）。"
+  (let ((xf (coerce x 'double-float)))
+    (declare (type double-float xf))
+    (cond ((%nan-p xf) xf)
+          ((or (= xf sb-ext:double-float-positive-infinity)
+               (= xf sb-ext:double-float-negative-infinity))
+           (sb-kernel:make-double-float #x7ff80000 0))
+          ((zerop xf) 5.0d-324)
+          (t
+           (let ((ax (abs xf)))
+             (- (%e3-nextafter-df ax sb-ext:double-float-positive-infinity)
+                ax))))))
 
-   参数用 COERCE 而非 (DECLARE (TYPE DOUBLE-FLOAT X))：本算子会被
-   vt-fast-map 的 8 路（元素类型）展开同时内联，整型分支上传入的是
-   fixnum —— 硬声明会触发「Derived type of ... is T」编译告警。
-   COERCE 在类型已匹配时由 SBCL 内联为恒等，零开销。"
-  (let* ((x (coerce x 'double-float))
-         (xf (abs x)))
-    (cond ((= xf 0.0d0) 5.0d-324)
-          ((/= xf xf) xf)                       ; NaN
-          ((= xf sb-ext:double-float-positive-infinity) xf)
-          (t (- (+ xf (* xf 2.220446049250313d-16)) xf)))))
+(defun %e3-op-spacing-sf (x)
+  "single 版 spacing（在单精度上算，输出 single-float）。"
+  (let ((xf (coerce x 'single-float)))
+    (declare (type single-float xf))
+    (cond ((%nan-p xf) xf)
+          ((or (= xf sb-ext:single-float-positive-infinity)
+               (= xf sb-ext:single-float-negative-infinity))
+           (sb-kernel:make-single-float #x7fc00000))
+          ((zerop xf) (sb-kernel:make-single-float 1))
+          (t
+           (let ((ax (abs xf)))
+             (- (%e3-nextafter-sf ax sb-ext:single-float-positive-infinity)
+                ax))))))
 
 (defun vt-spacing (tensor &key out dtype)
   "逐元素返回与该值相邻浮点数之间的距离（对标 numpy.spacing）。
-   以 double-float 精度计算。:out 契约同 vt-abs。
+   结果 dtype：float32 输入保持 float32，其余（含整数）→ float64；
+   :out 契约同 vt-abs。
    示例：(vt-item (vt-spacing 1.0d0)) => 2.220446049250313d-16
         (vt-item (vt-spacing 0.0d0)) => 4.9406564584124654d-324（最小非规格化数）
    打印形式分别是 `2.220446e-16` 与 `4.940656e-324`（§17.10.19）。"
-    (when (%cx-reject tensor)
+  (when (%cx-reject tensor)
     (error "vt-spacing: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
-;; 性能：原实现对每个元素做一次 lambda 调用 + 一次 with-float-safe
-  ;; （读写 FP 控制字，约 20ns/元素）+ 一次 %e3-nextafter 全分支比较，
-  ;; 1M 元素实测 309ms。这里把三者摊平：
-  ;;   1. 外层 vt-fast-map 已用 with-float-safe 包住整个循环，逐元素
-  ;;      再包一次纯属重复；
-  ;;   2. nextafter(|x|, +inf) - |x| 在 af>0 时恒等于 af*eps 的
-  ;;      「加后再减」，直接内联该算式（与 %e3-nextafter 同一条浮点路径，
-  ;;      逐位一致）；
-  ;;   3. 算子写成符号，供 vt-fast-map 编译期内联。
-  (let ((dt (%e3-float-prefer-dtype dtype :float64))
-        (in (ensure-vt tensor :dtype :float64)))
+  (let* ((in (ensure-vt tensor))
+         (dt (%e3-float-prefer-dtype dtype (vt-dtype in))))
     (if (eq dt :float32)
-        (vt-map #'%e3-op-spacing-df in :out out :dtype dt)
-        (%float-map #'%e3-op-spacing-df in out dt))))
+        (%float-map #'%e3-op-spacing-sf tensor out dt)
+        (%float-map #'%e3-op-spacing-df tensor out dt))))
 
 ;;; 整型范围回绕工具：（供 gcd/lcm 复用）
 (defun %e3-gcd2 (a b)

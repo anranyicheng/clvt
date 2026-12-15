@@ -586,7 +586,7 @@ def g8():
     add('sigmoid', f"(vt-sigmoid {lX})", lambda: 1 / (1 + np.exp(-X)), 'tol')
     add('relu', f"(vt-relu {lX})", lambda: np.maximum(X, 0.0), 'tol')
     add('relu 整数输入', "(vt-relu (vt-from-sequence (list -2 0 3) :dtype :int64))",
-        lambda: np.maximum(np.array([-2, 0, 3], dtype=np.int64), np.int64(0)))
+        lambda: np.maximum(np.array([-2, 0, 3], dtype=np.int64), 0.0))
     add('leaky-relu 默认alpha', f"(vt-leaky-relu {lX})",
         lambda: np.where(X > 0, X, 0.01 * X), 'tol')
     add('leaky-relu alpha=0.2', f"(vt-leaky-relu {lX} :alpha 0.2d0)",

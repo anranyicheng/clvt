@@ -674,7 +674,10 @@
 (defun vt-binary (fn t1 t2 &key out dtype)
   "二元逐元素运算（内部入口，等价于两参数 vt-map）。"
   (declare (optimize (speed 3) (safety 0)))
-  (apply #'vt-map fn (ensure-vt t1) (ensure-vt t2) :out out :dtype dtype))
+  ;; APPLY 的最后一个实参必须是列表 —— 原先写作
+  ;; (apply #'vt-map fn a b :out out :dtype dtype) 是非法的：末尾是 :DTYPE
+  ;; 而不是列表，运行期报「关键字参数 :DTYPE 缺少对应的值」。直接普通调用即可。
+  (vt-map fn (ensure-vt t1) (ensure-vt t2) :out out :dtype dtype))
 
 ;;; ------------------------------------------------------------------
 ;;; 编译期内联逐元素映射（对标原 vt-fast-map，消除 funcall 装箱）
@@ -1295,7 +1298,7 @@
                  (symbolp (cadr fn))
                  (cadr fn))))
     (if (null op)
-        `(apply #'vt-map ,fn ,@args)
+        `(apply #'vt-map ,fn (list ,@args))
         (multiple-value-bind (tensors dtype out)         
             (parse-vt-op-args args)
           (declare (list tensors))
@@ -1304,7 +1307,9 @@
                  ;; 原始实参：用来判断「是不是弱标量」（ensure-vt 之后就没这信息了）
                  (raws (loop repeat n collect (gensym "RAW"))))
             (if (not (or (= n 1) (= n 2) (= n 3)))
-                `(apply #'vt-map ,fn ,@args)
+                ;; APPLY 需要单一列表实参；,@args 展开成若干形式（含关键字对）
+                ;; 时原写法非法，落回这里就报「参数解析错误」。
+                `(apply #'vt-map ,fn (list ,@args))
                 `(with-float-safe                                 
                    (let* (,@(loop for ra in raws for tf in tensors
                                   collect `(,ra ,tf))
@@ -1476,8 +1481,7 @@
 
    结果 dtype 由「输入 dtype + 显式 :dtype + init-val 类型」决定，
    **不由 out 决定**（§4.2 H3 严格相等契约）。"
-  (declare (type vt tensor)
-           (type (or null fixnum list) axis)
+  (declare (type (or null fixnum list) axis)
            (type function reducer-fn))
   (setf tensor (ensure-vt tensor))
   ;; H5：:dtype 与 :out 同时给出时必须一致；此处提前拦截，

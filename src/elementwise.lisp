@@ -359,8 +359,13 @@
 
 (defun %infer-float-dtype (vt dtype)
   "推导逐元素数学函数的结果 dtype（对标 numpy「整型进 float64 出、
-   float32 进 float32 出」）。"
-  (or dtype (if (eq (vt-dtype vt) :float32) :float32 :float64)))
+   float32 进 float32 出」）。
+
+   VT 可能是未归一化的 list/标量（边界/API 层允许）：先 ensure-vt 再读
+   dtype，否则 (vt-sqrt '(4 9)) / (vt-sin '(1.0d0)) 会在这里抛
+   `The value (4 9) is not of type CLVT:VT`。数值路径 %FLOAT-MAP 内部
+   本来就会 ensure-vt，这里只是提前一步拿到同样的对象。"
+  (or dtype (if (eq (vt-dtype (ensure-vt vt)) :float32) :float32 :float64)))
 
 (defun %coerce-float-input (vt dt)
   "若 VT 已是指定浮点 dtype 则原样返回，否则转换为 DT。

@@ -177,7 +177,11 @@
     (return-from vt-pow (%cx-op-pow vt power :out out :dtype dtype)))
   (let* ((raw-vt vt)                        ; ensure 之前的原始实参，见下
          (vt (ensure-vt vt)))
-    (if (vt-p power)
+    ;; POWER 可以是 Lisp 数（标量指数）或张量/嵌套序列（逐元素广播幂）。
+    ;; 原判据 `(vt-p power)` 对 list/vector 为假，于是 `(vt-pow a '(2 2))`
+    ;; 进入标量分支、把整个列表当指数对象参与 `(expt x list)`（异常被吞成
+    ;; NaN）。np.power 的第二个操作数本来就是 array_like，判「是否标量」。
+    (if (not (numberp power))
         ;; ---- 张量指数：逐元素广播幂（自然提升，与 numpy.power 一致）----
         ;; 张量指数这条路原本用 `(vt-promote-type (vt-dtype vt) (vt-dtype power))`，
         ;; 而 vt 已被 ensure-vt —— 于是 `(vt-pow 2.0d0 f32数组)` 的底数是
@@ -188,20 +192,22 @@
         ;; 结果 dtype 必须显式下传：`vt-map` 只看到两个已 ensure 的张量，
         ;; 让它自己推断等于白算一遍（也是升宽的现场）。全张量输入下
         ;; `%op-final-dtype` 与 `vt-promote-type` 等价，故不改变既有行为。
-        (let* ((promoted (or dtype (%weak-final-dtype raw-vt vt power power)))
+        (let* ((raw-p power)
+               (p (ensure-vt raw-p))
+               (promoted (or dtype (%weak-final-dtype raw-vt vt raw-p p)))
                (int-result (member promoted
                                    '(:int8 :int16 :int32 :int64 :uint8 :uint16))))
           (if int-result
               ;; numpy 整型幂：负整数指数 → 0（C99 pow 后截断为整型）
               (vt-map (lambda (x y) (if (minusp y) 0 (expt x y)))
-                      vt power :out out :dtype promoted)
+                      vt p :out out :dtype promoted)
               ;; 实数幂：具名内核 + vt-fast-map 走编译期内联（见 %DEF-POW-KERNEL）。
               ;; 这一支原本是 lambda，1M f64 实测 47.7 ms，其中 35 ms 是闭包
               ;; 与 handler-case 的逐元素开销。
               (if (eq promoted :float32)
-                  (vt-fast-map (function %pow-op-sf) vt power
+                  (vt-fast-map (function %pow-op-sf) vt p
                                :out out :dtype promoted)
-                  (vt-fast-map (function %pow-op-df) vt power
+                  (vt-fast-map (function %pow-op-df) vt p
                                :out out :dtype promoted))))
         ;; ---- 标量指数：原路径 ----
         (let* ((in-dt (vt-dtype vt))

@@ -182,8 +182,10 @@
             :dtype (clvt::%e3-double-result-dtype dtype x xo y yo))))
 
 (defun old-lerp (start end weight &key out dtype)
+  ;; 权重保持原始弱标量身份（§16.31）：新实现已不再对 weight 预 ensure-vt，
+  ;; 参照实现必须保持同一 dtype 规则才能逐位对拍。
   (vt-map (lambda (s e w) (+ s (* (- e s) w)))
-          (clvt::ensure-vt start) (clvt::ensure-vt end) (clvt::ensure-vt weight)
+          (clvt::ensure-vt start) (clvt::ensure-vt end) weight
           :dtype dtype :out out))
 
 ;;; ==================================================================

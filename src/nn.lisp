@@ -68,8 +68,10 @@
   (when (%cx-reject vt)
     (error "vt-sigmoid: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
 (with-float-safe
-    (let* ((dt (or dtype (if (eq (vt-dtype vt) :float32) :float32 :float64)))
-           (a (ensure-vt vt))
+    ;; 先 ensure-vt 再读 dtype：原顺序对 list 实参抛
+    ;; `The value (0.0) is not of type CLVT:VT`。
+    (let* ((a (ensure-vt vt))
+           (dt (or dtype (if (eq (vt-dtype a) :float32) :float32 :float64)))
            ;; 统一硬契约前置：形状/dtype 严格相等/可写（非连续 out 允许，
            ;; 由下方 vt-map 通用路径正确处理 strides）
            (res (if out
@@ -108,12 +110,11 @@
   (when (%cx-reject vt)
     (error "vt-relu: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
 (with-float-safe
-    (let* ((in-dt (vt-dtype vt))
-           (dt (or dtype
-                   (if (member in-dt '(:int8 :int16 :int32 :int64 :uint8 :uint16))
-                       in-dt
-                       (if (eq in-dt :float32) :float32 :float64))))
-           (a (ensure-vt vt))
+    ;; 先 ensure-vt 再读 dtype（支持 list 实参）；结果 dtype 严格按 §3.4：
+    ;; 输出恒为浮点，float32 保持 float32，其余（含全部整数）提升 :float64。
+    ;; 原实现把整数输入留在原整数 dtype，违背同函数 docstring 与本节约定。
+    (let* ((a (ensure-vt vt))
+           (dt (or dtype (if (eq (vt-dtype a) :float32) :float32 :float64)))
            (res (if out
                     (vt-check-out out (vt-shape a) dt :op-name "vt-relu")
                     (make-vt (vt-shape a) 0 :dtype dt))))

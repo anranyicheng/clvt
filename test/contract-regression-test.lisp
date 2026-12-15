@@ -517,6 +517,186 @@
   ;; =========================================================================
 )
 
+  (section "全面升级回归：本轮审查修复点"
+
+  ;; 视图写入：offset=0 但长度小于底层数据数组的切片视图
+  (let* ((base (vt-from-sequence '(0 1 2 3) :dtype :int64))
+         (view (vt-narrow base 0 0 2)))
+    (vt-put view 1 9)
+    (check-eq "offset=0 切片视图 vt-put 写回底层" '(0 9 2 3) (vt-to-list base))
+    (check-eq "offset=0 切片视图 vt-put 视图可见" '(0 9) (vt-to-list view)))
+
+  ;; (setf vt-slice) 接受布尔字面量 T/NIL
+  (let ((b (vt-from-sequence '(0 1 0) :dtype :bool)))
+    (setf (vt-slice b '(0)) t)
+    (setf (vt-slice b '(1)) nil)
+    (check "setf vt-slice 接受 T/NIL"
+           (and (eq (vt-ref b 0) t) (eq (vt-ref b 1) nil) (eq (vt-ref b 2) nil))))
+
+  ;; vt-select：default 的复数提升 / 弱标量 / bool / 张量广播
+  (let ((c (vt-from-sequence '(1 0 1) :dtype :int64)))
+    (check "vt-select default 复数提升为 complex128"
+           (eq :complex128
+               (vt-dtype (vt-select (list c)
+                                    (list (vt-from-sequence '(1.0d0 2.0d0 3.0d0) :dtype :float64))
+                                    :default (complex 1.0d0 2.0d0)))))
+    (check "vt-select f32 choices + 弱标量 default 保持 float32"
+           (eq :float32
+               (vt-dtype (vt-select (list c)
+                                    (list (vt-from-sequence '(1.0 2.0 3.0) :dtype :float32))
+                                    :default 1.5))))
+    (check "vt-select bool choices + NIL default → bool"
+           (let ((r (vt-select (list c)
+                               (list (vt-astype c :bool)) :default nil)))
+             (and (eq (vt-dtype r) :bool) (eq (vt-ref r 0) t) (eq (vt-ref r 1) nil))))
+    (let ((c2 (vt-from-sequence '((0 1) (1 0)) :dtype :int64))
+          (d2 (vt-from-sequence '(7 8) :dtype :int64)))
+      (check-eq "vt-select 张量 default 按形状广播"
+                '((7 5) (5 8))
+                (vt-to-list (vt-select (list c2) (list 5) :default d2)))))
+
+  ;; vt-bincount：浮点拒绝 / 负 minlength / 空数组 / 带权 dtype
+  (check-eq "vt-bincount 空列表合法" nil (vt-to-list (vt-bincount '())))
+  (check-error "vt-bincount 非空浮点张量报错"
+               (lambda () (vt-bincount (vt-from-sequence '(1.0 2.0) :dtype :float64))))
+  (check-error "vt-bincount minlength 负数报错"
+               (lambda () (vt-bincount (vt-from-sequence '(1 2) :dtype :int64) :minlength -1)))
+  (check "vt-bincount 带权结果 dtype 恒 float64"
+         (eq :float64
+             (vt-dtype (vt-bincount (vt-from-sequence '(1 1 2) :dtype :int64)
+                                    :weights (vt-from-sequence '(0.5 1.0 2.0) :dtype :float64)))))
+  (check-eq "vt-bincount 带权数值"
+            '(0.0d0 1.5d0 2.0d0)
+            (vt-to-list (vt-bincount (vt-from-sequence '(1 1 2) :dtype :int64)
+                                     :weights (vt-from-sequence '(0.5 1.0 2.0) :dtype :float64))))
+
+  ;; vt-digitize：bins 含 NaN 时不触发浮点陷阱（对齐 numpy _monotonicity）
+  (let ((x (vt-from-sequence (list 0.5d0 1.5d0 2.5d0 (vt-get-nan :float64)) :dtype :float64))
+        (bins (vt-from-sequence (list 1.0d0 (vt-get-nan :float64)) :dtype :float64)))
+    (check-eq "vt-digitize 含 NaN bins" '(1 0 0 0) (vt-to-list (vt-digitize x bins))))
+
+  ;; vt-unique :axis 带 offset 的切片视图
+  (let* ((base (vt-from-sequence '((1 1) (1 1) (2 2)) :dtype :int64))
+         (view (vt-narrow base 0 1 3)))
+    (check-eq "vt-unique :axis 带 offset 切片" '((1 1) (2 2))
+              (vt-to-list (vt-unique view :axis 0))))
+
+  ;; vt-binary / vt-fast-map 回退路径
+  (check-eq "vt-binary 二元加法" '(4 6)
+            (vt-to-list (vt-binary #'+ (vt-from-sequence '(1 2) :dtype :int64)
+                                   (vt-from-sequence '(3 4) :dtype :int64))))
+
+  ;; vt-nextafter / vt-spacing 位级精确与 f32 返回类型
+  (check "vt-nextafter f64(1.5,2) = 1.5+2^-52"
+         (= (vt-item (vt-nextafter 1.5d0 2.0d0)) 1.5000000000000002d0))
+  (check "vt-nextafter f32 返回 float32"
+         (and (eq :float32 (vt-dtype (vt-nextafter (vt-from-sequence '(1.0) :dtype :float32)
+                                                   (vt-from-sequence '(2.0) :dtype :float32))))
+              (= (vt-item (vt-nextafter (vt-from-sequence '(1.0) :dtype :float32)
+                                        (vt-from-sequence '(2.0) :dtype :float32)))
+                 1.0000001)))
+  (check "vt-spacing f64(1.5) = 2^-52"
+         (= (vt-item (vt-spacing 1.5d0)) (expt 2.0d0 -52)))
+  (check "vt-spacing f32 返回 float32"
+         (let ((r (vt-spacing (vt-from-sequence '(1.5) :dtype :float32))))
+           (and (eq (vt-dtype r) :float32)
+                (= (vt-item r) (expt 2.0f0 -23)))))
+
+  ;; vt-fill-diagonal：浮点序列不截断、bool 接受 T/NIL
+  (check-eq "vt-fill-diagonal 浮点序列保留小数"
+            '((0.5d0 1.0d0) (2.0d0 1.5d0))
+            (vt-to-list (vt-fill-diagonal (vt-reshape (vt-arange 4 :dtype :float64) '(2 2))
+                                          '(0.5d0 1.5d0))))
+  (let ((r (vt-fill-diagonal (vt-zeros '(2 2) :dtype :bool) t)))
+    (check "vt-fill-diagonal bool 标量 T"
+           (and (eq (vt-ref r 0 0) t) (eq (vt-ref r 1 1) t) (eq (vt-ref r 0 1) nil))))
+
+  ;; vt-clip-tensor / vt-lerp 弱标量保持 float32
+  (check "vt-clip-tensor f32 + 弱标量保持 float32"
+         (let ((r (vt-clip-tensor (vt-from-sequence '(-1.0 0.5 2.0) :dtype :float32) 0.0 1.0)))
+           (and (eq (vt-dtype r) :float32)
+                (equal (vt-to-list r) '(0.0 0.5 1.0)))))
+  (check "vt-lerp f32 + 弱标量保持 float32"
+         (eq :float32
+             (vt-dtype (vt-lerp (vt-from-sequence '(0.0 1.0) :dtype :float32)
+                                (vt-from-sequence '(2.0 3.0) :dtype :float32) 0.5))))
+
+  ;; vt-take-along-axis / vt-put-along-axis
+  (let ((a (vt-reshape (vt-arange 6 :dtype :int64) '(2 3))))
+    (check-error "vt-take-along-axis 浮点索引报错"
+                 (lambda () (vt-take-along-axis a (vt-from-sequence '(0.0) :dtype :float64) 0)))
+    (check-eq "vt-take-along-axis 接受 list 索引" '((0 1 2))
+              (vt-to-list (vt-take-along-axis a '((0 0 0)) 0)))
+    (check-eq "vt-take-along-axis 逐列索引" '((3 1 2))
+              (vt-to-list (vt-take-along-axis a '((1 0 0)) 0)))
+    (check-error "vt-put-along-axis 浮点索引报错"
+                 (lambda () (vt-put-along-axis a (vt-from-sequence '((0) (1)) :dtype :float64)
+                                               (vt-from-sequence '((2) (9)) :dtype :int64) 1)))
+    (let* ((b (vt-reshape (vt-arange 4 :dtype :int64) '(2 2)))
+           (r (vt-put-along-axis b (vt-from-sequence '((0) (1)) :dtype :int64)
+                                 (vt-from-sequence '((2.7d0) (9.9d0)) :dtype :float64) 1)))
+      (check-eq "vt-put-along-axis 浮点写回 cast 截断" '((2 1) (2 9)) (vt-to-list r))
+      (check-eq "vt-put-along-axis 返回拷贝不改输入" '((0 1) (2 3)) (vt-to-list b))))
+
+  ;; vt-pow 指数接受 list / vt-searchsorted 接受 list
+  (check-eq "vt-pow 指数 list" '(4 9)
+            (vt-to-list (vt-pow (vt-from-sequence '(2 3) :dtype :int64) '(2 2))))
+  (check-eq "vt-searchsorted 接受 list 输入" 1
+            (vt-to-list (vt-searchsorted '(1.0d0 3.0d0) 2.0d0)))
+
+  ;; nn 激活 dtype 契约（§3.4：f32 保 f32，其余含整数 → float64）
+  (check "vt-relu 整数 → float64"
+         (eq :float64 (vt-dtype (vt-relu (vt-from-sequence '(-2 0 3) :dtype :int64)))))
+  (check "vt-relu f32 保持 float32"
+         (eq :float32 (vt-dtype (vt-relu (vt-from-sequence '(-2.0 3.0) :dtype :float32)))))
+  (check "vt-sigmoid 整数 → float64"
+         (eq :float64 (vt-dtype (vt-sigmoid (vt-from-sequence '(0 1) :dtype :int64)))))
+
+  ;; 数组 API 入口接受 list
+  (check-eq "vt-kron 接受 list" '(1 2) (vt-to-list (vt-kron '(1 2) '(1))))
+  (check-eq "vt-roll 接受 list" '(4 1 2 3) (vt-to-list (vt-roll '(1 2 3 4) 1)))
+  (check-eq "vt-repeat 接受 list" '(1 1 2 2) (vt-to-list (vt-repeat '(1 2) 2)))
+  (check-eq "vt-tile 接受 list" '((1 2 1 2)) (vt-to-list (vt-tile '(1 2) '(1 2))))
+  (check-eq "vt-fliplr 接受 list" '((3 2 1)) (vt-to-list (vt-fliplr '((1 2 3)))))
+  (check-eq "vt-flipud 接受 list" '((3 4) (1 2)) (vt-to-list (vt-flipud '((1 2) (3 4)))))
+  (check-eq "vt-sqrt 接受 list" '(2.0d0 3.0d0) (vt-to-list (vt-sqrt '(4.0d0 9.0d0))))
+  (check-eq "vt-topk 接受 list" '(3 2) (vt-to-list (vt-topk '(1 2 3) 2)))
+  (check "vt-standardize 接受 list"
+         (eq :float64 (vt-dtype (vt-standardize '(1.0d0 2.0d0 3.0d0)))))
+  (check-shape "vt-layer-norm 接受 list 输入与 gamma"
+               '(1 3)
+               (vt-layer-norm '((1.0d0 2.0d0 3.0d0)) '(3) :gamma '(1.0d0 1.0d0 1.0d0)))
+  (check "vt-percentile 接受 list"
+         (eq :float64 (vt-dtype (vt-percentile '(1.0d0 2.0d0 3.0d0) 50))))
+
+  ;; 归约族入口接受 list/序列（数组 API 入口 ensure-vt 归一）
+  (check-eq "vt-sum 接受 list" 6 (vt-item (vt-sum '(1 2 3))))
+  (check-eq "vt-amax / vt-amin 接受 list" '(3 1)
+            (list (vt-item (vt-amax '(1 2 3))) (vt-item (vt-amin '(1 2 3)))))
+  (check "vt-all / vt-any 接受 list"
+         (and (eq (vt-item (vt-all '(1 0 1))) nil)
+              (eq (vt-item (vt-any '(0 0 1))) t)))
+  (check-eq "vt-argmax 接受 list" 1 (vt-item (vt-argmax '(1 3 2))))
+  (check-eq "vt-mean 接受 list" 2.0d0 (vt-item (vt-mean '(1 2 3))))
+  (check-eq "vt-var 接受 list" (/ 2.0d0 3.0d0) (vt-item (vt-var '(1 2 3))))
+  (check-eq "vt-std 接受 list" (sqrt (/ 2.0d0 3.0d0)) (vt-item (vt-std '(1 2 3))))
+  (check-eq "vt-average 接受 list" 2.0d0 (vt-item (vt-average '(1 2 3))))
+  (check-eq "vt-median 接受 list" 2.0d0 (vt-item (vt-median '(1 2 3))))
+  (check-eq "vt-nanstd 接受 list" (sqrt (/ 2.0d0 3.0d0)) (vt-item (vt-nanstd '(1 2 3))))
+  (check-eq "vt-quantile 接受 list" 2.0d0 (vt-item (vt-quantile '(1 2 3) 0.5)))
+  (check-eq "vt-ptp 接受 list" 2 (vt-item (vt-ptp '(1 2 3))))
+  (check-eq "vt-sort 接受 list" '(1 2 3) (vt-to-list (vt-sort '(3 1 2))))
+  (check-eq "vt-argsort 接受 list" '(1 2 0) (vt-to-list (vt-argsort '(3 1 2))))
+  (check-eq "vt-cumsum 接受 list" '(1 3 6) (vt-to-list (vt-cumsum '(1 2 3))))
+  (check-eq "vt-cumprod 接受 list" '(1 2 6) (vt-to-list (vt-cumprod '(1 2 3))))
+  (check-eq "vt-diff 接受 list" '(1 1) (vt-to-list (vt-diff '(1 2 3))))
+  (check-eq "vt-gradient 接受 list" '(1.0d0 1.0d0 1.0d0)
+            (vt-to-list (vt-gradient '(1.0d0 2.0d0 3.0d0))))
+  (check-eq "vt-histogram 接受 list" '((1 2)) (list (vt-to-list (vt-histogram '(1 2 3) :bins 2))))
+  (check-eq "vt-reduce 接受 list" 6
+            (vt-item (vt-reduce '(1 2 3) nil 0 (lambda (a b) (values (+ a b) t)))))
+  (check-eq "vt-nanmedian 接受 list" 2.0d0 (vt-item (vt-nanmedian '(1 2 3)))))
+
   (section "回归护栏：既有正确行为不得被本次修改破坏 "
 
   (check-eq "vt-roll 非零位移数值不变"

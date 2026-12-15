@@ -815,9 +815,10 @@
                          (:nanargmax "忽略 NaN 的最大值下标")
                          (:nanargmin "忽略 NaN 的最小值下标")
                          (t (string-downcase op))))
-         (declare (type vt tensor)
-                  (type (or null fixnum list) axis)
+         (declare (type (or null fixnum list) axis)
                   (type (or null vt) out))
+         ;; 入口归一（数组 API：list/vector/标量均应可归约）
+         (setf tensor (ensure-vt tensor))
          (with-float-safe
            (let* ((in-shape (vt-shape tensor))
                   (rank (length in-shape))
@@ -996,9 +997,9 @@
     `(defun ,fn-name (tensor &key axis keepdims dtype out)
        ,(format nil "沿 AXIS 归约；复数输入的分派入口（实现在 %REDUCE-~a）。"
                 name)
-       (declare (type vt tensor)
-                (type (or null fixnum list) axis)
+       (declare (type (or null fixnum list) axis)
                 (type (or null vt) out))
+       (setf tensor (ensure-vt tensor))
        ,@(when fast
            `((let ((fast-result (funcall ,fast tensor axis keepdims dtype out)))
                (when fast-result (return-from ,fn-name fast-result)))))
@@ -1253,6 +1254,8 @@
   "vt-average 的实现体（weights 已由外层归一：NIL 表示等权）。"
   ;; weights 缺省 → 等权（numpy: weights=None）。走 vt-mean 既省一次全 1 张量
   ;; 与一次逐元素乘法，又天然继承 axis/keepdims/dtype/out 的同一套契约。
+  (setf tensor (ensure-vt tensor))
+  (when weights (setf weights (ensure-vt weights)))
   (when (null weights)
     (return-from %average-impl
       (vt-mean tensor :axis axis :keepdims keepdims :dtype dtype :out out)))
@@ -1300,6 +1303,7 @@
   dtype 语义（§4.2 H3「严格相等」）：结果 dtype = 显式 :dtype，否则按输入提升
   （:float32 → :float32，其余 → :float64，均值恒为浮点）。**不由 out 决定**；
   out 必须精确匹配结果 shape/dtype。空归约区结果为 NaN。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-mean (%cx-op-mean tensor :axis axis :keepdims keepdims :dtype dtype :out out)))
   (let* ((shape (vt-shape tensor))
@@ -1375,6 +1379,7 @@
   "方差（对标 numpy.var）。
   dtype 语义同 vt-mean（§4.2 H3「严格相等」）。DDOF 为自由度增量（缺省 0，
   即总体方差）。有效样本数 ≤ ddof 时结果为 NaN。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-var (%cx-op-var tensor :axis axis :keepdims keepdims :ddof ddof :dtype dtype :out out)))
   (when (eq dtype :bool)
@@ -1447,6 +1452,7 @@
 
 (defun vt-std (tensor &key axis keepdims (ddof 0) dtype out)
   "标准差 sqrt(vt-var)（对标 numpy.std）。dtype 语义同 vt-var。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-std (%cx-op-std tensor :axis axis :keepdims keepdims :ddof ddof :dtype dtype :out out)))
   (when (eq dtype :bool)
@@ -1729,17 +1735,20 @@
   陷阱全开，`inf + (-inf)`、`inf * 0` 会直接抛 FLOATING-POINT-INVALID-OPERATION，
   而 numpy 只是给出 nan 并继续（`np.cumprod([inf, 0])` → `[inf, nan]`）。
   用「外壳 + 内核」两层而不是把 150 行循环体整体缩进，是为了让 diff 只反映语义变更。"
+  (setf tensor (ensure-vt tensor))
   (with-float-safe
    (%vt-cumulative tensor op init-val :axis axis :dtype dtype :out out)))
 
 (defun vt-cumsum (tensor &key axis dtype out)
   "沿 AXIS 的累积和（axis 缺省全展平）。等价 (vt-cumulative tensor #\+ 0 :axis axis)。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-cumsum (%cx-op-cumsum tensor :axis axis :dtype dtype :out out)))
   (vt-cumulative tensor #'+ 0 :axis axis :dtype dtype :out out))
 
 (defun vt-cumprod (tensor &key axis dtype out)
   "沿 AXIS 的累积积（axis 缺省全展平）。等价 (vt-cumulative tensor #\* 1 :axis axis)。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-cumprod (%cx-op-cumprod tensor :axis axis :dtype dtype :out out)))
   (vt-cumulative tensor #'* 1 :axis axis :dtype dtype :out out))
@@ -2231,9 +2240,10 @@
    会直接抛 `The value (0 1) is not of type ...`，而 numpy 是支持的；
    复数入参走同一折叠路径（折叠只用 transpose/reshape，与 dtype 无关）。
    :keepdims 语义同 numpy：axis=nil 时结果形状为全 1（秩不变）。"
+  (setf tensor (ensure-vt tensor))
   ;; 多轴 / 单元素列表：在复数分派**之前**处理，复数也能享受折叠路径
   (when (listp axis)
-    (let ((axes (vt-normalize-axes axis (length (vt-shape (ensure-vt tensor))))))
+    (let ((axes (vt-normalize-axes axis (length (vt-shape tensor)))))
       (cond ((null axes) (setf axis nil))
             ((null (cdr axes)) (setf axis (car axes)))
             (t (return-from vt-median
@@ -2350,6 +2360,7 @@
      numpy 的 np.percentile(a, [10 90], axis=(0,1)) 形状 (2, …) 一致。
    返回：0 维张量（当 axis=nil 且 keepdims=nil）、形状 (1 1 ... 1)
          的张量（当 axis=nil 且 keepdims=t）、或降维后的张量。"
+  (setf tensor (ensure-vt tensor))
   ;; ---- 分位点序列：逐个算再沿首轴堆叠（对标 numpy 的 q 数组语义）----
   (when (or (null percentile)
             (consp percentile)
@@ -2597,6 +2608,8 @@
   示例：
     (nth-value 0 (vt-histogram (vt-arange 10) :bins 5))            ; => 各箱计数
     (nth-value 1 (vt-histogram (vt-arange 10) :bins '(0 2 5 9)))   ; => (0 2 5 9)"
+  (setf tensor (ensure-vt tensor))
+  (when weights (setf weights (ensure-vt weights)))
   (when (%cx-reject tensor)
     (error "vt-histogram: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
   (when (and weights (%cx-any-p weights))
@@ -2733,6 +2746,7 @@
   "升序排序（对标 numpy.sort）。AXIS 缺省 -1；NaN 排在末尾。"
   ;; ===== 快路径：axis=nil 且输入连续 =====
   ;; 展平后就是一整段连续 run，直接原地排序；结果仍是一维（与原实现一致）。
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-sort (%cx-op-sort tensor :axis axis)))
   (when (and (null axis) (plusp (vt-size tensor)) (vt-contiguous-p tensor))
@@ -2807,6 +2821,7 @@
 
 (defun vt-argsort (tensor &key (axis -1))
   "返回升序排序后的下标（对标 numpy.argsort）。AXIS 缺省 -1。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-argsort (%cx-op-argsort tensor :axis axis)))
   (with-float-safe
@@ -3033,6 +3048,7 @@
 
   dtype 语义（§4.2 H3「严格相等」）：结果 dtype = 输入浮点提升 + 显式 :dtype，
   **不由 out 决定**；out 的 dtype 必须精确等于结果 dtype。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-nanmean (%cx-op-nanmean tensor :axis axis :keepdims keepdims :dtype dtype :out out)))
   (let* ((compute-dtype (if (eq (vt-dtype (ensure-vt tensor)) :float32) :float32 :float64))
@@ -3071,6 +3087,7 @@
 
   性能：axis=nil 走两趟特化内核（和+计数 → 离差平方和），
   原实现的 10+ 趟中间张量流水线在 1M double 上实测 331ms。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-nanvar (%cx-op-nanvar tensor :axis axis :keepdims keepdims :ddof ddof :dtype dtype :out out)))
   (when (eq dtype :bool)
@@ -3120,6 +3137,7 @@
 
 (defun vt-nanstd (tensor &key axis keepdims (ddof 0) dtype out)
   "忽略 NaN 的标准差（sqrt(vt-nanvar)）。dtype 语义同 vt-nanvar。"
+  (setf tensor (ensure-vt tensor))
   (when (%cx-any-p tensor)
     (return-from vt-nanstd (%cx-op-nanstd tensor :axis axis :keepdims keepdims :ddof ddof :dtype dtype :out out)))
   (when (eq dtype :bool)
@@ -3168,6 +3186,7 @@
    复数（§16.16）：按 (实部, 虚部) 字典序排序取中位，偶数个取中间两值均值；
    任一分量为 NaN 的元素视为缺失。复数分支在 complex-ops.lisp
    用同名 defun 覆盖本函数，重载本文件后复数会掉进实数内核（静默取实部）。"
+  (setf tensor (ensure-vt tensor))
   (when (and dtype (null (%cx-any-p tensor)) (not (eq dtype :float64)))
     (error "vt-nanmedian: 实数输入的结果 dtype 恒为 :float64（对标 numpy.nanmedian），~
             收到 :dtype ~a。需要别的精度请对结果再 vt-astype。" dtype))
@@ -3296,7 +3315,7 @@
 
 (defun vt-diff (vt &key (axis -1) (n 1))
   "沿 AXIS 计算 N 阶离散差分（对标 numpy.diff）。"
-  (let ((result vt))
+  (let ((result (ensure-vt vt)))
     (loop repeat n do
       (let* ((sh (vt-shape result))
              (ax (vt-normalize-axis axis (length sh)))
@@ -3603,6 +3622,7 @@
 
 (defun vt-gradient (tensor &key (spacing 1.0d0) axis)
   "数值梯度（对标 numpy.gradient）。SPACING 为标量或每轴的间距；AXIS 限定求梯度的轴。"
+  (setf tensor (ensure-vt tensor))
   (let* ((shape (vt-shape tensor))
          (rank (length shape))
          (axes (cond ((null axis)

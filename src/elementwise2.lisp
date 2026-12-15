@@ -300,9 +300,9 @@
                    (vt-from-sequence '(0 1 2) :dtype :int64))          ; => [1 4 12]"
   (when (%cx-reject vt shift)
     (error "vt-left-shift: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
-  (if (vt-p shift)
-      (vt-map (lambda (x s) (ash x s)) vt shift :dtype dtype :out out)
-      (vt-map (lambda (x) (ash x shift)) vt :dtype dtype :out out)))
+  (if (numberp shift)
+      (vt-map (lambda (x) (ash x shift)) vt :dtype dtype :out out)
+      (vt-map (lambda (x s) (ash x s)) vt (ensure-vt shift) :dtype dtype :out out)))
 
 (defun vt-right-shift (vt shift &key out dtype)
   "逐元素右移（对标 numpy.right_shift / 算术右移）。
@@ -316,9 +316,9 @@
     (vt-right-shift (vt-from-sequence '(-8 8 12) :dtype :int64) 2)     ; => [-2 2 3]"
   (when (%cx-reject vt shift)
     (error "vt-right-shift: 不支持复数输入（numpy 同样拒绝）。见 CONVENTIONS §16.11"))
-  (if (vt-p shift)
-      (vt-map (lambda (x s) (ash x (- s))) vt shift :dtype dtype :out out)
-      (vt-map (lambda (x) (ash x (- shift))) vt :dtype dtype :out out)))
+  (if (numberp shift)
+      (vt-map (lambda (x) (ash x (- shift))) vt :dtype dtype :out out)
+      (vt-map (lambda (x s) (ash x (- s))) vt (ensure-vt shift) :dtype dtype :out out)))
 
 (declaim (inline %op-clip))
 (declaim (inline %op-clip-lo %op-clip-hi))
@@ -415,8 +415,9 @@ missing a_max；若只要下限请显式传 MAX-VAL 为 nil）"))
   "逐元素线性插值 start + (end - start) * weight，
       对标 numpy 的 a + (b-a)*t 形式（三者均支持广播）。
       :dtype 决定结果 dtype（缺省按提升规则），:out 契约同 vt-+。"
-  (vt-fast-map #'%op-lerp3 (ensure-vt start) (ensure-vt end) (ensure-vt weight)
-               :dtype dtype :out out))
+  ;; 同理不得预先 ensure-vt：保留原始实参的弱标量身份（§16.31），
+  ;; f32 张量与 0/1 标量插值应保持 float32（numpy 同）。
+  (vt-fast-map #'%op-lerp3 start end weight :dtype dtype :out out))
 
 (defun vt-cbrt (vt &key out dtype)
   "逐元素立方根。定义为 signum(x)*|x|^(1/3)，因此负数返回实数值

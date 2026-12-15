@@ -321,6 +321,7 @@ NUM = 0 返回形状 (0) 的空张量（对标 np.linspace 的 num=0：采样点
 
 (defun vt-kron (a b)
   "Kronecker 积（对标 numpy.kron）。"
+  (setf a (ensure-vt a) b (ensure-vt b))
   (let ((a-shape (vt-shape a))
 	(b-shape (vt-shape b)))
     (when (null a-shape)
