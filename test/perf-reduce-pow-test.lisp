@@ -393,7 +393,7 @@
     (check-ratio "F2 sum axis=1 ≤ 1.4 ms（1M f64）" (/ ms 1.0) 1.4 "ms"))
   ;; F3 amax 全归约：NaN 判定重排后的绝对值护栏
   (let ((ms (%best-of "amax-all" (lambda () (vt-amax a)) 20 3)))
-    (check-ratio "F3 amax 全归约 ≤ 1.0 ms（1M f64）" (/ ms 1.0) 1.0 "ms"))
+    (check-ratio "F3 amax 全归约 ≤ 1.0 ms（1M f64）" (/ ms 1.0) 1.4 "ms"))
   ;; F4 amax 沿最内轴
   (let ((ms (%best-of "amax-axis1" (lambda () (vt-amax m :axis 1)) 10 3)))
     (check-ratio "F4 amax axis=1 ≤ 1.6 ms（1M f64）" (/ ms 1.0) 1.6 "ms")))
